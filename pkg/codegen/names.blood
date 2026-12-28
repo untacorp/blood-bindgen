@@ -1,0 +1,199 @@
+/// Top-level Blood identifier reservation and collision resolution across a translation unit.
+namespace bindgen.codegen
+
+priv struct NameTable {
+    decl_names: Map<u64, str>
+    elided_typedefs: Set<u64>
+    c_type_spellings: Map<u64, str>
+    used_top_names: Set<str>
+    used_fn_names: Set<str>
+}
+
+priv fn should_include_decl(d: view bindgen.ir.Decl, config: EmitConfig) -> bool {
+    if config.include_system_decls {
+        return true
+    }
+    !d.origin.is_system_header || d.origin.is_main_file
+}
+
+priv fn claim_unique_name(candidate: str, mut used: Set<str>) -> str {
+    if used.insert(candidate.clone()) {
+        return candidate.clone()
+    }
+    loop (n: u64 = 2) {
+        let next = "${candidate}_${n}"
+        if used.insert(next.clone()) {
+            return next
+        }
+        continue(n + 1)
+    }
+}
+
+priv fn owned_or(opt: Option<str>, fallback: str) -> str {
+    match opt {
+        .Some(s) => s.clone()
+        .None => fallback.clone()
+    }
+}
+
+priv fn decl_display_name(unit: bindgen.ir.TranslationUnit, decl: bindgen.ir.DeclId) -> str {
+    if unit.get_decl_view(decl) is .Some(d) {
+        if d.name is .Some(n) {
+            return n.clone()
+        }
+    }
+    "Decl_${decl.index()}"
+}
+
+priv fn try_lift_typedef_name(
+    unit: bindgen.ir.TranslationUnit,
+    td_id: bindgen.ir.DeclId,
+    td_raw: str,
+    td_clean: str,
+    target_decl: bindgen.ir.DeclId,
+    included_ids: Set<u64>,
+    mut decl_names: Map<u64, str>,
+    mut c_type_spellings: Map<u64, str>,
+    mut elided_typedefs: Set<u64>,
+    mut used_top_names: Set<str>,
+) {
+    if !included_ids.contains(target_decl.index()) {
+        return
+    }
+    let .Some(target) = unit.get_decl_view(target_decl) else { return }
+    if target.name is .None && !decl_names.contains(target_decl.index()) {
+        let unique = claim_unique_name(td_clean, mut used_top_names)
+        decl_names.insert(target_decl.index(), unique)
+        c_type_spellings.insert(target_decl.index(), td_raw.clone())
+        let _ = elided_typedefs.insert(td_id.index())
+    } else if target.name is .Some(tn) && tn == td_raw {
+        c_type_spellings.insert(target_decl.index(), td_raw.clone())
+        let _ = elided_typedefs.insert(td_id.index())
+    }
+}
+
+/// Assigns unique Blood names across all top-level items (types, enum constants, macro constants,
+/// service name) and unique method names inside `extern service`.
+priv fn build_name_table(
+    unit: bindgen.ir.TranslationUnit,
+    config: EmitConfig,
+) -> NameTable {
+    let decl_names = Map.new<u64, str>()
+    let elided_typedefs = Set.new<u64>()
+    let c_type_spellings = Map.new<u64, str>()
+    let used_top_names = Set.new<str>()
+    let used_fn_names = Set.new<str>()
+    let included_ids = Set.new<u64>()
+    let anon_counter: u64 = 0
+
+    for id in unit.top_decls {
+        if unit.get_decl_view(id) is .Some(d) {
+            if should_include_decl(d, config) {
+                let _ = included_ids.insert(id.index())
+            }
+        }
+    }
+
+    // Reserve the service name so no type or constant can collide with `extern service <Name>`.
+    let _ = used_top_names.insert(config.service_name.clone())
+
+    // Pass 1: claim explicit named records/enums and lift typedef names onto anonymous tags
+    // only when both the typedef and target tag belong to included declarations.
+    for id in unit.top_decls {
+        if !included_ids.contains(id.index()) {
+            continue
+        }
+        let .Some(d) = unit.get_decl_view(id) else { continue }
+        match d.kind {
+            .Record(r) => {
+                if d.name is .Some(n) {
+                    let clean = sanitize_type_name(n, "AnonRecord")
+                    let unique = claim_unique_name(clean, mut used_top_names)
+                    decl_names.insert(id.index(), unique)
+                    let prefix = match r.kind {
+                        .Struct => "struct "
+                        .Union => "union "
+                    }
+                    c_type_spellings.insert(id.index(), "${prefix}${n}")
+                }
+            }
+            .Enum(_) => {
+                if d.name is .Some(n) {
+                    let clean = sanitize_type_name(n, "AnonEnum")
+                    let unique = claim_unique_name(clean, mut used_top_names)
+                    decl_names.insert(id.index(), unique)
+                    c_type_spellings.insert(id.index(), "enum ${n}")
+                }
+            }
+            .Typedef(td) => {
+                if d.name is .Some(td_raw_view) {
+                    let td_raw = td_raw_view.clone()
+                    let td_clean = sanitize_type_name(td_raw, "AnonTypedef")
+                    if unit.get_type_view(td.target_ty) is .Some(target) {
+                        match target.kind {
+                            .RecordRef { decl } => try_lift_typedef_name(
+                                unit, id, td_raw, td_clean, decl,
+                                included_ids, mut decl_names, mut c_type_spellings,
+                                mut elided_typedefs, mut used_top_names,
+                            )
+                            .EnumRef { decl } => try_lift_typedef_name(
+                                unit, id, td_raw, td_clean, decl,
+                                included_ids, mut decl_names, mut c_type_spellings,
+                                mut elided_typedefs, mut used_top_names,
+                            )
+                            .Scalar { .. } | .Pointer { .. } | .Array { .. }
+                            | .IncompleteArray { .. } | .TypedefRef { .. }
+                            | .FunctionProto { .. } | .Unsupported { .. } => {}
+                        }
+                    }
+                }
+            }
+            .Function(_) | .Constant(_) => {}
+        }
+    }
+
+    // Pass 2: assign names to remaining declarations, reserving top-level constants in
+    // `used_top_names` so types and constants never collide.
+    for id in unit.top_decls {
+        if !included_ids.contains(id.index()) || decl_names.contains(id.index()) {
+            continue
+        }
+        let .Some(d) = unit.get_decl_view(id) else { continue }
+        match d.kind {
+            .Record(_) | .Enum(_) => {
+                anon_counter += 1
+                let raw_name = owned_or(d.name, "Anon_${anon_counter}")
+                let clean = sanitize_type_name(raw_name, "Anon_${anon_counter}")
+                let unique = claim_unique_name(clean, mut used_top_names)
+                decl_names.insert(id.index(), unique)
+            }
+            .Typedef(_) => {
+                if !elided_typedefs.contains(id.index()) {
+                    let raw_name = owned_or(d.name, "Typedef_${id.index()}")
+                    let clean = sanitize_type_name(raw_name, "Typedef_${id.index()}")
+                    let unique = claim_unique_name(clean, mut used_top_names)
+                    decl_names.insert(id.index(), unique)
+                }
+            }
+            .Function(f) => {
+                let base = strip_prefix_ident(f.c_symbol, config.strip_fn_prefix)
+                let unique = claim_unique_name(base, mut used_fn_names)
+                decl_names.insert(id.index(), unique)
+            }
+            .Constant(_) => {
+                let raw_name = owned_or(d.name, "CONST_${id.index()}")
+                let clean = sanitize_ident(raw_name, "CONST_${id.index()}")
+                let unique = claim_unique_name(clean, mut used_top_names)
+                decl_names.insert(id.index(), unique)
+            }
+        }
+    }
+
+    NameTable {
+        decl_names,
+        elided_typedefs,
+        c_type_spellings,
+        used_top_names,
+        used_fn_names,
+    }
+}

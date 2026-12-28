@@ -1,4 +1,4 @@
-/// Pure C-IR analysis, type mapping, Blood C11 layout verification, and fail-closed ABI policy.
+/// Pure C-IR emission planning: coordinates naming, layout validation, and fail-closed ABI policy.
 namespace bindgen.codegen
 
 pub struct EmitConfig {
@@ -111,913 +111,14 @@ pub struct PlannedUnit {
     pub emitted_symbols: Vec<str>
 }
 
-@derive(Copy, Eq, Hash)
-priv enum TypeSlot {
-    StructField
-    FnParam
-    FnReturn
-    CallbackParam
-    CallbackReturn
-    TypedefTarget
-}
-
-@derive(Copy, Eq, Hash)
-priv struct MapCacheKey {
-    ty_id: u32
-    slot: TypeSlot
-}
-
-@derive(Copy)
-priv struct MappedTypeView {
-    // Wrapper marker kept minimal; cached values use `MappedType`.
-    dummy: u8 = 0
-}
-
-priv struct MappedType {
-    blood_ty: str
-    pass_by_move: bool
-}
-
-priv fn MappedType.duplicate(m: MappedType) -> MappedType {
-    MappedType { blood_ty: m.blood_ty.clone(), pass_by_move: m.pass_by_move }
-}
-
-priv enum MapTypeResult {
-    Ok(MappedType)
-    Unsupported { reason: bindgen.ir.UnsupportedReason, detail: str }
-}
-
-priv fn MapTypeResult.duplicate(r: MapTypeResult) -> MapTypeResult {
-    match r {
-        .Ok(m) => .Ok(MappedType.duplicate(m))
-        .Unsupported { reason, detail } => .Unsupported { reason, detail: detail.clone() }
-    }
-}
-
-priv struct NameTable {
-    decl_names: Map<u64, str>
-    elided_typedefs: Set<u64>
-    c_type_spellings: Map<u64, str>
-    used_top_names: Set<str>
-    used_fn_names: Set<str>
-}
-
-priv struct MapperCtx {
-    decl_names: Map<u64, str>
-    elided_typedefs: Set<u64>
-    included_records: Set<u64>
-    emitted_enums: Set<u64>
-    opaque_records: Set<u64>
-    skipped_records: Set<u64>
-    record_layouts: Map<u64, bindgen.ir.AbiLayout>
-    enum_layouts: Map<u64, bindgen.ir.AbiLayout>
-    type_cache: Map<MapCacheKey, MapTypeResult>
-    target_int_cache: Map<u64, bool>
-}
-
-priv fn is_emitted_record(mctx: MapperCtx, decl: bindgen.ir.DeclId) -> bool {
-    mctx.included_records.contains(decl.index()) && !mctx.skipped_records.contains(decl.index())
-}
-
-priv fn decl_display_name(unit: bindgen.ir.TranslationUnit, decl: bindgen.ir.DeclId) -> str {
-    if unit.get_decl_view(decl) is .Some(d) {
-        if d.name is .Some(n) {
-            return n.clone()
-        }
-    }
-    "Decl_${decl.index()}"
-}
-
-priv fn enum_fallback_repr(unit: bindgen.ir.TranslationUnit, decl: bindgen.ir.DeclId) -> str {
-    if unit.get_decl_view(decl) is .Some(d) {
-        if d.kind is .Enum(e) {
-            return enum_repr_type(unit, e)
-        }
-    }
-    "i32"
-}
-
-priv fn compute_enum_layout(unit: bindgen.ir.TranslationUnit, decl: bindgen.ir.DeclId) -> Option<bindgen.ir.AbiLayout> {
-    let .Some(d) = unit.get_decl_view(decl) else { return .None }
-    let .Enum(e) = d.kind else { return .None }
-    if e.layout is .Some(l) {
-        return .Some(l)
-    }
-    let repr_ty = enum_repr_type(unit, e)
-    let sz: u64 = if repr_ty.ends_with("8") {
-        1
-    } else if repr_ty.ends_with("16") {
-        2
-    } else if repr_ty.ends_with("64") {
-        8
-    } else {
-        4
-    }
-    .Some(bindgen.ir.AbiLayout { size: sz, align: sz })
-}
-
-priv fn is_wrapped_typedef_target(
-    unit: bindgen.ir.TranslationUnit,
-    target_base: bindgen.ir.TypeId,
-    mctx: MapperCtx,
-) -> bool {
-    match unit.get_type_view(target_base) {
-        .Some(tb) => match tb.kind {
-            .RecordRef { decl: rec_decl } => {
-                is_emitted_record(mctx, rec_decl) && !mctx.opaque_records.contains(rec_decl.index())
-            }
-            .EnumRef { .. } => true
-            .Scalar { .. } | .Pointer { .. } | .Array { .. } | .IncompleteArray { .. }
-            | .TypedefRef { .. } | .FunctionProto { .. } | .Unsupported { .. } => false
-        }
-        .None => false
-    }
-}
-
-/// Assigns unique Blood names across all top-level items (types, enum constants, macro constants,
-/// service name) and unique method names inside `extern service`.
-priv fn build_name_table(
+priv fn plan_enums(
     unit: bindgen.ir.TranslationUnit,
     config: EmitConfig,
-) -> NameTable {
-    let decl_names = Map.new<u64, str>()
-    let elided_typedefs = Set.new<u64>()
-    let c_type_spellings = Map.new<u64, str>()
-    let used_top_names = Set.new<str>()
-    let used_fn_names = Set.new<str>()
-    let included_ids = Set.new<u64>()
-    let anon_counter: u64 = 0
-
-    for id in unit.top_decls {
-        if unit.get_decl_view(id) is .Some(d) {
-            if should_include_decl(d, config) {
-                let _ = included_ids.insert(id.index())
-            }
-        }
-    }
-
-    // Reserve the service name so no type or constant can collide with `extern service <Name>`.
-    let _ = used_top_names.insert(config.service_name.clone())
-
-    // Pass 1: claim explicit named records/enums and lift typedef names onto anonymous tags
-    // only when both the typedef and target tag belong to included declarations.
-    for id in unit.top_decls {
-        if !included_ids.contains(id.index()) {
-            continue
-        }
-        let .Some(d) = unit.get_decl_view(id) else { continue }
-        match d.kind {
-            .Record(r) => {
-                if d.name is .Some(n) {
-                    let clean = sanitize_type_name(n, "AnonRecord")
-                    let unique = claim_unique_name(clean, mut used_top_names)
-                    decl_names.insert(id.index(), unique)
-                    let prefix = match r.kind {
-                        .Struct => "struct "
-                        .Union => "union "
-                    }
-                    c_type_spellings.insert(id.index(), "${prefix}${n}")
-                }
-            }
-            .Enum(_) => {
-                if d.name is .Some(n) {
-                    let clean = sanitize_type_name(n, "AnonEnum")
-                    let unique = claim_unique_name(clean, mut used_top_names)
-                    decl_names.insert(id.index(), unique)
-                    c_type_spellings.insert(id.index(), "enum ${n}")
-                }
-            }
-            .Typedef(td) => {
-                if d.name is .Some(td_raw) {
-                    let td_clean = sanitize_type_name(td_raw, "AnonTypedef")
-                    if unit.get_type_view(td.target_ty) is .Some(target) {
-                        match target.kind {
-                            .RecordRef { decl } => {
-                                if included_ids.contains(decl.index()) {
-                                    if unit.get_decl_view(decl) is .Some(rec) {
-                                        if rec.name is .None && !decl_names.contains(decl.index()) {
-                                            let unique = claim_unique_name(td_clean, mut used_top_names)
-                                            decl_names.insert(decl.index(), unique)
-                                            c_type_spellings.insert(decl.index(), td_raw.clone())
-                                            elided_typedefs.insert(id.index())
-                                        } else if rec.name is .Some(rn) && rn == td_raw {
-                                            c_type_spellings.insert(decl.index(), td_raw.clone())
-                                            elided_typedefs.insert(id.index())
-                                        }
-                                    }
-                                }
-                            }
-                            .EnumRef { decl } => {
-                                if included_ids.contains(decl.index()) {
-                                    if unit.get_decl_view(decl) is .Some(enm) {
-                                        if enm.name is .None && !decl_names.contains(decl.index()) {
-                                            let unique = claim_unique_name(td_clean, mut used_top_names)
-                                            decl_names.insert(decl.index(), unique)
-                                            c_type_spellings.insert(decl.index(), td_raw.clone())
-                                            elided_typedefs.insert(id.index())
-                                        } else if enm.name is .Some(en) && en == td_raw {
-                                            c_type_spellings.insert(decl.index(), td_raw.clone())
-                                            elided_typedefs.insert(id.index())
-                                        }
-                                    }
-                                }
-                            }
-                            .Scalar { .. } | .Pointer { .. } | .Array { .. }
-                            | .IncompleteArray { .. } | .TypedefRef { .. }
-                            | .FunctionProto { .. } | .Unsupported { .. } => {}
-                        }
-                    }
-                }
-            }
-            .Function(_) | .Constant(_) => {}
-        }
-    }
-
-    // Pass 2: assign names to remaining declarations, reserving top-level constants in
-    // `used_top_names` so types and constants never collide.
-    for id in unit.top_decls {
-        if !included_ids.contains(id.index()) || decl_names.contains(id.index()) {
-            continue
-        }
-        let .Some(d) = unit.get_decl_view(id) else { continue }
-        match d.kind {
-            .Record(_) | .Enum(_) => {
-                anon_counter += 1
-                let raw_name = owned_or(d.name, "Anon_${anon_counter}")
-                let clean = sanitize_type_name(raw_name, "Anon_${anon_counter}")
-                let unique = claim_unique_name(clean, mut used_top_names)
-                decl_names.insert(id.index(), unique)
-            }
-            .Typedef(_) => {
-                if !elided_typedefs.contains(id.index()) {
-                    let raw_name = owned_or(d.name, "Typedef_${id.index()}")
-                    let clean = sanitize_type_name(raw_name, "Typedef_${id.index()}")
-                    let unique = claim_unique_name(clean, mut used_top_names)
-                    decl_names.insert(id.index(), unique)
-                }
-            }
-            .Function(f) => {
-                let base = strip_prefix_ident(f.c_symbol, config.strip_fn_prefix)
-                let unique = claim_unique_name(base, mut used_fn_names)
-                decl_names.insert(id.index(), unique)
-            }
-            .Constant(_) => {
-                let raw_name = owned_or(d.name, "CONST_${id.index()}")
-                let clean = sanitize_ident(raw_name, "CONST_${id.index()}")
-                let unique = claim_unique_name(clean, mut used_top_names)
-                decl_names.insert(id.index(), unique)
-            }
-        }
-    }
-
-    NameTable {
-        decl_names,
-        elided_typedefs,
-        c_type_spellings,
-        used_top_names,
-        used_fn_names,
-    }
-}
-
-priv fn claim_unique_name(candidate: str, mut used: Set<str>) -> str {
-    if used.insert(candidate.clone()) {
-        return candidate.clone()
-    }
-    loop (n: u64 = 2) {
-        let next = "${candidate}_${n}"
-        if used.insert(next.clone()) {
-            return next
-        }
-        continue(n + 1)
-    }
-}
-
-priv fn should_include_decl(d: view bindgen.ir.Decl, config: EmitConfig) -> bool {
-    if config.include_system_decls {
-        return true
-    }
-    // Allow non-system headers and allowlist-promoted headers (`is_main_file` or already filtered
-    // into `unit.top_decls` by `pkg/clang` via `allow_file_prefixes`).
-    !d.origin.is_system_header || d.origin.is_main_file || config.include_system_decls
-}
-
-priv fn scalar_to_blood(kind: bindgen.ir.ScalarKind, slot: TypeSlot) -> MapTypeResult {
-    match kind {
-        .Void => .Unsupported {
-            reason: .UnresolvedType,
-            detail: "`void` cannot be used as a value type",
-        }
-        .Bool => .Ok(MappedType { blood_ty: "bool", pass_by_move: false })
-        .CharS | .I8 => .Ok(MappedType { blood_ty: "i8", pass_by_move: false })
-        .CharU | .U8 => .Ok(MappedType { blood_ty: "u8", pass_by_move: false })
-        .I16 => .Ok(MappedType { blood_ty: "i16", pass_by_move: false })
-        .U16 => .Ok(MappedType { blood_ty: "u16", pass_by_move: false })
-        .I32 | .CInt => .Ok(MappedType { blood_ty: "i32", pass_by_move: false })
-        .U32 | .CUInt => .Ok(MappedType { blood_ty: "u32", pass_by_move: false })
-        .I64 | .CLongLong => .Ok(MappedType { blood_ty: "i64", pass_by_move: false })
-        .U64 | .CULongLong => .Ok(MappedType { blood_ty: "u64", pass_by_move: false })
-        .CLong => {
-            if slot is .CallbackParam | .CallbackReturn {
-                return .Unsupported {
-                    reason: .NonStandardCallingConv,
-                    detail: "`std.ffi.CLong` cannot cross on C callback parameters",
-                }
-            }
-            .Ok(MappedType { blood_ty: "std.ffi.CLong", pass_by_move: false })
-        }
-        .CULong => {
-            if slot is .CallbackParam | .CallbackReturn {
-                return .Unsupported {
-                    reason: .NonStandardCallingConv,
-                    detail: "`std.ffi.CULong` cannot cross on C callback parameters",
-                }
-            }
-            .Ok(MappedType { blood_ty: "std.ffi.CULong", pass_by_move: false })
-        }
-        .SizeT => {
-            if slot is .CallbackParam | .CallbackReturn {
-                return .Unsupported {
-                    reason: .NonStandardCallingConv,
-                    detail: "`std.ffi.CSize` cannot cross on C callback parameters",
-                }
-            }
-            .Ok(MappedType { blood_ty: "std.ffi.CSize", pass_by_move: false })
-        }
-        .SSizeT => {
-            if slot is .CallbackParam | .CallbackReturn {
-                return .Unsupported {
-                    reason: .NonStandardCallingConv,
-                    detail: "`std.ffi.CSsize` cannot cross on C callback parameters",
-                }
-            }
-            .Ok(MappedType { blood_ty: "std.ffi.CSsize", pass_by_move: false })
-        }
-        .F32 => .Ok(MappedType { blood_ty: "f32", pass_by_move: false })
-        .F64 => .Ok(MappedType { blood_ty: "f64", pass_by_move: false })
-        .LongDouble => .Unsupported {
-            reason: .LongDouble,
-            detail: "C `long double` has no portable Blood float representation",
-        }
-        .I128 | .U128 => .Unsupported {
-            reason: .Int128,
-            detail: "C 128-bit integer ABI crossing is not enabled",
-        }
-    }
-}
-
-priv fn is_c_char_scalar(kind: bindgen.ir.ScalarKind) -> bool {
-    kind is .CharS | .CharU | .I8 | .U8
-}
-
-priv fn unwrap_typedef_id(unit: bindgen.ir.TranslationUnit, id: bindgen.ir.TypeId, depth: u64) -> bindgen.ir.TypeId {
-    if depth > 16 {
-        return id
-    }
-    let .Some(node) = unit.get_type_view(id) else { return id }
-    match node.kind {
-        .TypedefRef { underlying, .. } => unwrap_typedef_id(unit, underlying, depth + 1)
-        .Scalar { .. } | .Pointer { .. } | .Array { .. } | .IncompleteArray { .. }
-        | .RecordRef { .. } | .EnumRef { .. } | .FunctionProto { .. } | .Unsupported { .. } => id
-    }
-}
-
-priv fn is_opaque_record(unit: bindgen.ir.TranslationUnit, decl_id: bindgen.ir.DeclId) -> bool {
-    let .Some(d) = unit.get_decl_view(decl_id) else { return true }
-    match d.kind {
-        .Record(r) => !r.is_definition || r.fields.len() == 0
-        .Enum(_) | .Typedef(_) | .Function(_) | .Constant(_) => false
-    }
-}
-
-/// Checks whether `ty_id` contains a target-sized C integer (`CSize`, `CLong`, etc.) inside a
-/// by-value record/array tree; Blood rejects such records on C callback signatures.
-priv fn contains_target_sized_int(
-    unit: bindgen.ir.TranslationUnit,
-    ty_id: bindgen.ir.TypeId,
-    mut mctx: MapperCtx,
-    mut seen_decls: Set<u64>,
-    depth: u64,
-) -> bool {
-    if depth > 16 {
-        return false
-    }
-    if mctx.target_int_cache.lookup(ty_id.index()) is .Some(cached) {
-        return cached
-    }
-    let .Some(node) = unit.get_type_view(ty_id) else { return false }
-    let res = match node.kind {
-        .Scalar { kind } => kind is .CLong | .CULong | .SizeT | .SSizeT
-        .Pointer { .. } | .IncompleteArray { .. } | .EnumRef { .. }
-        | .FunctionProto { .. } | .Unsupported { .. } => false
-        .TypedefRef { underlying, .. } => {
-            contains_target_sized_int(unit, underlying, mut mctx, mut seen_decls, depth + 1)
-        }
-        .Array { elem, .. } => {
-            contains_target_sized_int(unit, elem, mut mctx, mut seen_decls, depth + 1)
-        }
-        .RecordRef { decl } => {
-            if mctx.opaque_records.contains(decl.index()) || mctx.skipped_records.contains(decl.index()) {
-                false
-            } else if !seen_decls.insert(decl.index()) {
-                false
-            } else {
-                let found = match unit.get_decl_view(decl) {
-                    .Some(d) => match d.kind {
-                        .Record(r) => for f in r.fields {
-                            if contains_target_sized_int(unit, f.ty, mut mctx, mut seen_decls, depth + 1) {
-                                break true
-                            }
-                        } else { false }
-                        .Enum(_) | .Typedef(_) | .Function(_) | .Constant(_) => false
-                    }
-                    .None => false
-                }
-                let _ = seen_decls.remove(decl.index())
-                found
-            }
-        }
-    }
-    mctx.target_int_cache.insert(ty_id.index(), res)
-    res
-}
-
-priv fn round_up_u64(val: u64, align: u64) -> u64 {
-    if align <= 1 {
-        return val
-    }
-    let rem = val % align
-    if rem == 0 { val } else { val + (align - rem) }
-}
-
-priv fn scalar_abi_layout(kind: bindgen.ir.ScalarKind) -> Option<bindgen.ir.AbiLayout> {
-    match kind {
-        .Void | .LongDouble | .I128 | .U128 => .None
-        .Bool | .CharS | .CharU | .I8 | .U8 => .Some(bindgen.ir.AbiLayout { size: 1, align: 1 })
-        .I16 | .U16 => .Some(bindgen.ir.AbiLayout { size: 2, align: 2 })
-        .I32 | .U32 | .CInt | .CUInt | .F32 => .Some(bindgen.ir.AbiLayout { size: 4, align: 4 })
-        .I64 | .U64 | .CLong | .CULong | .CLongLong | .CULongLong | .SizeT | .SSizeT | .F64 => {
-            .Some(bindgen.ir.AbiLayout { size: 8, align: 8 })
-        }
-    }
-}
-
-/// Computes the exact size and alignment Blood gives to `ty_id` inside a `@repr(C)` record.
-priv fn blood_field_layout(
-    unit: bindgen.ir.TranslationUnit,
-    ty_id: bindgen.ir.TypeId,
+    c_type_spellings: Map<u64, str>,
     mctx: MapperCtx,
-    depth: u64,
-) -> Option<bindgen.ir.AbiLayout> {
-    if depth > 16 {
-        return .None
-    }
-    let .Some(node) = unit.get_type_view(ty_id) else { return .None }
-    match node.kind {
-        .Scalar { kind } => scalar_abi_layout(kind)
-        .Pointer { .. } | .FunctionProto { .. } => .Some(bindgen.ir.AbiLayout { size: 8, align: 8 })
-        .TypedefRef { underlying, .. } => blood_field_layout(unit, underlying, mctx, depth + 1)
-        .Array { elem, len } => {
-            if len == 0 { return .None }
-            let inner = blood_field_layout(unit, elem, mctx, depth + 1) ?? return .None
-            .Some(bindgen.ir.AbiLayout { size: inner.size * len, align: inner.align })
-        }
-        .RecordRef { decl } => {
-            if mctx.opaque_records.contains(decl.index()) {
-                return .Some(bindgen.ir.AbiLayout { size: 8, align: 8 })
-            }
-            mctx.record_layouts.lookup(decl.index())
-        }
-        .EnumRef { decl } => {
-            match mctx.enum_layouts.lookup(decl.index()) {
-                .Some(l) => .Some(l)
-                .None => compute_enum_layout(unit, decl)
-            }
-        }
-        .IncompleteArray { .. } | .Unsupported { .. } => .None
-    }
-}
-
-priv fn map_type(
-    unit: bindgen.ir.TranslationUnit,
-    ty_id: bindgen.ir.TypeId,
-    slot: TypeSlot,
-    mut mctx: MapperCtx,
-    depth: u64,
-) -> MapTypeResult {
-    if depth > 14 {
-        return .Unsupported {
-            reason: .UnresolvedType,
-            detail: "C type exceeds Blood's 16-level C-ABI nesting limit",
-        }
-    }
-
-    let ckey = MapCacheKey { ty_id: bindgen.ir.TypeId.raw_u32(ty_id), slot }
-    if depth == 0 {
-        if mctx.type_cache.lookup(ckey) is .Some(cached) {
-            return MapTypeResult.duplicate(cached)
-        }
-    }
-
-    let .Some(node) = unit.get_type_view(ty_id) else {
-        return .Unsupported {
-            reason: .UnresolvedType,
-            detail: "missing TypeId ${ty_id.index()}",
-        }
-    }
-
-    let res = match node.kind {
-        .Scalar { kind } => scalar_to_blood(kind, slot)
-        .TypedefRef { decl, underlying } => {
-            if !mctx.elided_typedefs.contains(decl.index()) {
-                let base_id = unwrap_typedef_id(unit, underlying, 0)
-                if is_wrapped_typedef_target(unit, base_id, mctx) {
-                    if slot is .CallbackParam | .CallbackReturn {
-                        let seen_d = Set.new<u64>()
-                        if contains_target_sized_int(unit, underlying, mut mctx, mut seen_d, 0) {
-                            return .Unsupported {
-                                reason: .NonStandardCallingConv,
-                                detail: "typedef contains target-sized C integer unsupported on callback",
-                            }
-                        }
-                    }
-                    if mctx.decl_names.get_cloned(decl.index()) is .Some(name) {
-                        let out = MapTypeResult.Ok(MappedType { blood_ty: name, pass_by_move: false })
-                        if depth == 0 {
-                            mctx.type_cache.insert(ckey, MapTypeResult.duplicate(out))
-                        }
-                        return out
-                    }
-                }
-            }
-            map_type(unit, underlying, slot, mut mctx, depth + 1)
-        }
-        .RecordRef { decl } => {
-            if mctx.skipped_records.contains(decl.index()) {
-                let name = mctx.decl_names.get_cloned(decl.index()) ?? decl_display_name(unit, decl)
-                MapTypeResult.Unsupported {
-                    reason: .UnresolvedType,
-                    detail: "record `${name}` was skipped due to unsupported ABI layout",
-                }
-            } else if !mctx.included_records.contains(decl.index()) {
-                MapTypeResult.Unsupported {
-                    reason: .UnresolvedType,
-                    detail: "external record `${decl_display_name(unit, decl)}` is outside included headers",
-                }
-            } else {
-                let name = mctx.decl_names.get_cloned(decl.index()) ?? "AnonRecord_${decl.index()}"
-                let is_opaque = mctx.opaque_records.contains(decl.index()) || is_opaque_record(unit, decl)
-                if is_opaque {
-                    MapTypeResult.Unsupported {
-                        reason: .UnresolvedType,
-                        detail: "opaque record `${name}` cannot be passed or stored by value",
-                    }
-                } else if (slot is .CallbackParam | .CallbackReturn) {
-                    let seen_d = Set.new<u64>()
-                    if contains_target_sized_int(unit, ty_id, mut mctx, mut seen_d, 0) {
-                        MapTypeResult.Unsupported {
-                            reason: .NonStandardCallingConv,
-                            detail: "record `${name}` contains target-sized C integer unsupported on callback",
-                        }
-                    } else {
-                        let by_move = slot is .FnParam | .CallbackParam
-                        .Ok(MappedType { blood_ty: name, pass_by_move: by_move })
-                    }
-                } else {
-                    let by_move = slot is .FnParam | .CallbackParam
-                    .Ok(MappedType { blood_ty: name, pass_by_move: by_move })
-                }
-            }
-        }
-        .EnumRef { decl } => {
-            if mctx.emitted_enums.contains(decl.index()) {
-                let name = mctx.decl_names.get_cloned(decl.index()) ?? "AnonEnum_${decl.index()}"
-                .Ok(MappedType { blood_ty: name, pass_by_move: false })
-            } else {
-                .Ok(MappedType { blood_ty: enum_fallback_repr(unit, decl), pass_by_move: false })
-            }
-        }
-        .Array { elem, len, elem_qual } => {
-            if slot is .FnParam | .CallbackParam {
-                map_pointer_type(unit, elem, elem_qual, slot, mut mctx, depth + 1)
-            } else if len == 0 {
-                MapTypeResult.Unsupported {
-                    reason: .FlexibleArray,
-                    detail: "zero-length C arrays have no Blood `@repr(C)` layout",
-                }
-            } else if !(slot is .StructField | .TypedefTarget) {
-                .Unsupported {
-                    reason: .UnresolvedType,
-                    detail: "fixed C array cannot be returned by value in C",
-                }
-            } else {
-                match map_type(unit, elem, .StructField, mut mctx, depth + 1) {
-                    .Ok(inner) => .Ok(MappedType {
-                        blood_ty: "[${inner.blood_ty}; ${len}]",
-                        pass_by_move: false,
-                    })
-                    .Unsupported { reason, detail } => .Unsupported { reason, detail }
-                }
-            }
-        }
-        .IncompleteArray { elem, elem_qual } => {
-            if slot is .StructField {
-                MapTypeResult.Unsupported {
-                    reason: .FlexibleArray,
-                    detail: "C flexible array member has no Blood `@repr(C)` size",
-                }
-            } else {
-                map_pointer_type(unit, elem, elem_qual, slot, mut mctx, depth + 1)
-            }
-        }
-        .Pointer { pointee, pointee_qual } => {
-            map_pointer_type(unit, pointee, pointee_qual, slot, mut mctx, depth + 1)
-        }
-        .FunctionProto { .. } => .Unsupported {
-            reason: .UnresolvedType,
-            detail: "bare C function type without pointer wrapper",
-        }
-        .Unsupported { reason, spelling } => .Unsupported {
-            reason,
-            detail: "unsupported C type `${spelling}`",
-        }
-    }
-
-    if depth == 0 {
-        mctx.type_cache.insert(ckey, MapTypeResult.duplicate(res))
-    }
-    res
-}
-
-priv fn map_pointer_type(
-    unit: bindgen.ir.TranslationUnit,
-    pointee: bindgen.ir.TypeId,
-    qual: bindgen.ir.Qualifiers,
-    slot: TypeSlot,
-    mut mctx: MapperCtx,
-    depth: u64,
-) -> MapTypeResult {
-    let base_id = unwrap_typedef_id(unit, pointee, 0)
-    let .Some(base_node) = unit.get_type_view(base_id) else {
-        return .Unsupported {
-            reason: .UnresolvedType,
-            detail: "missing pointee TypeId ${base_id.index()}",
-        }
-    }
-
-    let in_struct_or_typedef = slot is .StructField | .TypedefTarget
-
-    match base_node.kind {
-        .Scalar { kind } => {
-            if kind is .Void {
-                let raw_ptr = if qual.is_const { "std.ffi.Ptr<()>" } else { "std.ffi.MutPtr<()>" }
-                let ty = if in_struct_or_typedef { raw_ptr } else { "Option<${raw_ptr}>" }
-                return .Ok(MappedType { blood_ty: ty, pass_by_move: false })
-            }
-            if is_c_char_scalar(kind) && qual.is_const && (slot is .FnParam) {
-                return .Ok(MappedType { blood_ty: "Option<std.ffi.CStr>", pass_by_move: false })
-            }
-            match scalar_to_blood(kind, slot) {
-                .Ok(inner) => {
-                    let raw_ptr = if qual.is_const {
-                        "std.ffi.Ptr<${inner.blood_ty}>"
-                    } else {
-                        "std.ffi.MutPtr<${inner.blood_ty}>"
-                    }
-                    let ty = if in_struct_or_typedef { raw_ptr } else { "Option<${raw_ptr}>" }
-                    .Ok(MappedType { blood_ty: ty, pass_by_move: false })
-                }
-                .Unsupported { .. } => {
-                    let raw_ptr = if qual.is_const { "std.ffi.Ptr<()>" } else { "std.ffi.MutPtr<()>" }
-                    let ty = if in_struct_or_typedef { raw_ptr } else { "Option<${raw_ptr}>" }
-                    .Ok(MappedType { blood_ty: ty, pass_by_move: false })
-                }
-            }
-        }
-        .RecordRef { decl } => {
-            if !is_emitted_record(mctx, decl) {
-                // External/system record outside included headers, or record skipped for layout:
-                // degrade pointer cleanly to opaque void pointer instead of dangling identifier.
-                let raw_ptr = if qual.is_const { "std.ffi.Ptr<()>" } else { "std.ffi.MutPtr<()>" }
-                let ty = if in_struct_or_typedef { raw_ptr } else { "Option<${raw_ptr}>" }
-                return .Ok(MappedType { blood_ty: ty, pass_by_move: false })
-            }
-            let name = mctx.decl_names.get_cloned(decl.index()) ?? "AnonRecord_${decl.index()}"
-            let is_opaque = mctx.opaque_records.contains(decl.index()) || is_opaque_record(unit, decl)
-            if is_opaque {
-                if in_struct_or_typedef {
-                    return .Ok(MappedType { blood_ty: name, pass_by_move: false })
-                }
-                return .Ok(MappedType { blood_ty: "Option<${name}>", pass_by_move: false })
-            }
-            let raw_ptr = if qual.is_const {
-                "std.ffi.Ptr<${name}>"
-            } else {
-                "std.ffi.MutPtr<${name}>"
-            }
-            let ty = if in_struct_or_typedef { raw_ptr } else { "Option<${raw_ptr}>" }
-            .Ok(MappedType { blood_ty: ty, pass_by_move: false })
-        }
-        .EnumRef { decl } => {
-            let target_ty = if mctx.emitted_enums.contains(decl.index()) {
-                mctx.decl_names.get_cloned(decl.index()) ?? "AnonEnum_${decl.index()}"
-            } else {
-                enum_fallback_repr(unit, decl)
-            }
-            let raw_ptr = if qual.is_const {
-                "std.ffi.Ptr<${target_ty}>"
-            } else {
-                "std.ffi.MutPtr<${target_ty}>"
-            }
-            let ty = if in_struct_or_typedef { raw_ptr } else { "Option<${raw_ptr}>" }
-            .Ok(MappedType { blood_ty: ty, pass_by_move: false })
-        }
-        .Pointer { .. } | .IncompleteArray { .. } => {
-            // Blood forbids `Ptr<Ptr<T>>`, so map C `T **` to a pointer to an opaque 64-bit slot.
-            let raw_ptr = if qual.is_const { "std.ffi.Ptr<u64>" } else { "std.ffi.MutPtr<u64>" }
-            let ty = if in_struct_or_typedef { raw_ptr } else { "Option<${raw_ptr}>" }
-            .Ok(MappedType { blood_ty: ty, pass_by_move: false })
-        }
-        .FunctionProto { proto } => {
-            if proto.is_variadic {
-                return .Unsupported {
-                    reason: .FunctionPointerVariadic,
-                    detail: "variadic C function pointers are not supported",
-                }
-            }
-            if !(proto.conv is .C) {
-                return .Unsupported {
-                    reason: .NonStandardCallingConv,
-                    detail: "non-C calling convention on function pointer",
-                }
-            }
-            let cb_params: Vec<str> = []
-            for p_id in proto.params {
-                match map_type(unit, p_id, .CallbackParam, mut mctx, depth + 1) {
-                    .Ok(pm) => {
-                        if pm.pass_by_move {
-                            cb_params.push("move ${pm.blood_ty}")
-                        } else {
-                            cb_params.push(pm.blood_ty)
-                        }
-                    }
-                    .Unsupported { reason, detail } => return .Unsupported { reason, detail }
-                }
-            }
-            let ret_base = unwrap_typedef_id(unit, proto.ret, 0)
-            let is_void_ret = match unit.get_type_view(ret_base) {
-                .Some(rt) => match rt.kind {
-                    .Scalar { kind } => kind is .Void
-                    .Pointer { .. } | .Array { .. } | .IncompleteArray { .. }
-                    | .TypedefRef { .. } | .RecordRef { .. } | .EnumRef { .. }
-                    | .FunctionProto { .. } | .Unsupported { .. } => false
-                }
-                .None => false
-            }
-            let params_text = std.text.join(cb_params, ", ")
-            let fn_sig = if is_void_ret {
-                "fn(${params_text})"
-            } else {
-                match map_type(unit, proto.ret, .CallbackReturn, mut mctx, depth + 1) {
-                    .Ok(rm) => "fn(${params_text}) -> ${rm.blood_ty}"
-                    .Unsupported { reason, detail } => return .Unsupported { reason, detail }
-                }
-            }
-            let ty = if slot is .FnParam { fn_sig } else { "std.ffi.CFn<${fn_sig}>" }
-            .Ok(MappedType { blood_ty: ty, pass_by_move: false })
-        }
-        .Array { elem, .. } => {
-            map_pointer_type(unit, elem, qual, slot, mut mctx, depth + 1)
-        }
-        .TypedefRef { .. } => .Unsupported {
-            reason: .UnresolvedType,
-            detail: "unresolved typedef cycle in pointer target",
-        }
-        .Unsupported { reason, spelling } => .Unsupported {
-            reason,
-            detail: "pointer to unsupported C type `${spelling}`",
-        }
-    }
-}
-
-priv fn enum_repr_type(unit: bindgen.ir.TranslationUnit, e: view bindgen.ir.EnumDecl) -> str {
-    let signed = true
-    let size: u64 = 4
-    if e.layout is .Some(l) {
-        size = l.size
-    }
-    if e.underlying_ty is .Some(uid) {
-        let base_id = unwrap_typedef_id(unit, uid, 0)
-        if unit.get_type_view(base_id) is .Some(tn) {
-            if tn.kind is .Scalar { kind } {
-                signed = match kind {
-                    .U8 | .CharU | .U16 | .U32 | .CUInt | .U64 | .CULong | .CULongLong | .SizeT | .Bool => false
-                    .Void | .CharS | .I8 | .I16 | .I32 | .CInt | .I64 | .CLong | .CLongLong | .SSizeT | .F32 | .F64 | .LongDouble | .I128 | .U128 => true
-                }
-            }
-        }
-    }
-    if size == 1 {
-        return if signed { "i8" } else { "u8" }
-    }
-    if size == 2 {
-        return if signed { "i16" } else { "u16" }
-    }
-    if size == 8 {
-        return if signed { "i64" } else { "u64" }
-    }
-    if signed { "i32" } else { "u32" }
-}
-
-priv fn format_enum_literal(repr_ty: str, c: view bindgen.ir.EnumConstant) -> str {
-    let is_unsigned_repr = repr_ty.starts_with("u")
-    if !is_unsigned_repr && !c.is_unsigned {
-        return "${c.signed_val}"
-    }
-    let u = c.unsigned_val
-    if repr_ty == "u8" {
-        return "${u & 255u64}"
-    }
-    if repr_ty == "u16" {
-        return "${u & 65_535u64}"
-    }
-    if repr_ty == "u32" {
-        return "${u & 4_294_967_295u64}"
-    }
-    if repr_ty == "u64" {
-        return "${u}"
-    }
-    "${c.signed_val}"
-}
-
-priv fn owned_or(opt: Option<str>, fallback: str) -> str {
-    match opt {
-        .Some(s) => s.clone()
-        .None => fallback.clone()
-    }
-}
-
-/// Plans all Blood emissions, resolves record dependencies and Blood `@repr(C)` layout parity,
-/// and records explicit diagnostics for any skipped/unsupported C items.
-pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> PlannedUnit {
-    let names = build_name_table(unit, config)
-    let included_records = Set.new<u64>()
-    let emitted_enums = Set.new<u64>()
-    let opaque_records = Set.new<u64>()
-    let skipped_records = Set.new<u64>()
-    let record_layouts = Map.new<u64, bindgen.ir.AbiLayout>()
-    let enum_layouts = Map.new<u64, bindgen.ir.AbiLayout>()
-    let diagnostics: Vec<bindgen.ir.Diagnostic> = []
-
-    for d in unit.diagnostics {
-        diagnostics.push(d.clone())
-    }
-
-    // Pre-scan included records and enums before type mapping.
-    for id in unit.top_decls {
-        let .Some(d) = unit.get_decl_view(id) else { continue }
-        if !should_include_decl(d, config) {
-            continue
-        }
-        match d.kind {
-            .Record(r) => {
-                let _ = included_records.insert(id.index())
-                if !r.is_definition || r.fields.len() == 0 {
-                    opaque_records.insert(id.index())
-                } else if r.layout is .Some(l) {
-                    record_layouts.insert(id.index(), l)
-                }
-            }
-            .Enum(_) => {
-                let _ = emitted_enums.insert(id.index())
-                if compute_enum_layout(unit, id) is .Some(l) {
-                    enum_layouts.insert(id.index(), l)
-                }
-            }
-            .Typedef(_) | .Function(_) | .Constant(_) => {}
-        }
-    }
-
-    let mctx = MapperCtx {
-        decl_names: names.decl_names,
-        elided_typedefs: names.elided_typedefs,
-        included_records,
-        emitted_enums,
-        opaque_records,
-        skipped_records,
-        record_layouts,
-        enum_layouts,
-        type_cache: Map.new(),
-        target_int_cache: Map.new(),
-    }
-
-    let records: Vec<EmittedRecord> = []
+    mut used_top_names: Set<str>,
+) -> Vec<EmittedEnum> {
     let enums: Vec<EmittedEnum> = []
-    let typedefs: Vec<EmittedTypedef> = []
-    let functions: Vec<EmittedFunction> = []
-    let constants: Vec<EmittedConstant> = []
-    let emitted_symbols: Vec<str> = []
-
-    // Phase A: plan enums first (constants reserve names in `used_top_names`).
     for id in unit.top_decls {
         let .Some(d) = unit.get_decl_view(id) else { continue }
         if !should_include_decl(d, config) {
@@ -1026,17 +127,16 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
         if d.kind is .Enum(e) {
             let blood_name = mctx.decl_names.get_cloned(id.index()) ?? "AnonEnum_${id.index()}"
             let c_name = owned_or(d.name, blood_name)
-            let c_type_spelling = names.c_type_spellings.get_cloned(id.index()) ?? ""
+            let c_type_spelling = c_type_spellings.get_cloned(id.index()) ?? ""
             let repr_ty = enum_repr_type(unit, e)
             let consts: Vec<EmittedEnumConst> = []
             for c in e.constants {
                 let raw_cname = sanitize_ident(c.name, "ENUM_ITEM")
-                let cname = claim_unique_name(raw_cname, mut names.used_top_names)
-                let lit = format_enum_literal(repr_ty, c)
+                let cname = claim_unique_name(raw_cname, mut used_top_names)
                 consts.push(EmittedEnumConst {
                     blood_name: cname,
                     c_name: c.name.clone(),
-                    literal: lit,
+                    literal: format_enum_literal(repr_ty, c),
                 })
             }
             enums.push(EmittedEnum {
@@ -1051,9 +151,128 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
             })
         }
     }
+    enums
+}
 
-    // Phase B: plan records with fixed-point `skipped_records` propagation so out-of-order
-    // nested definitions (`Outer` declared before `Inner`) always see `Inner`'s final status.
+priv enum FieldCheckResult {
+    Ok(Vec<ResolvedRecordField>)
+    Failed { reason: bindgen.ir.UnsupportedReason, message: str }
+}
+
+priv fn resolve_record_fields(
+    unit: bindgen.ir.TranslationUnit,
+    r: view bindgen.ir.RecordDecl,
+    layout: bindgen.ir.AbiLayout,
+    mut mctx: MapperCtx,
+) -> FieldCheckResult {
+    let resolved_fields: Vec<ResolvedRecordField> = []
+    let used_field_names = Set.new<str>()
+    let sim_off: u64 = 0
+    let sim_align: u64 = layout.align
+
+    for i in 0..r.fields.len() {
+        let f = r.fields[i]
+        if f.bitfield_width is .Some(w) {
+            return .Failed {
+                reason: .Bitfield,
+                message: "bitfield of width ${w} bits is unsupported in Blood `@repr(C)`",
+            }
+        }
+        if f.is_anonymous {
+            return .Failed {
+                reason: .AnonymousCompositeField,
+                message: "anonymous nested struct/union field requires flattening",
+            }
+        }
+        if (f.offset_bits % 8) != 0 {
+            return .Failed {
+                reason: .Bitfield,
+                message: "non-byte-aligned field offset (${f.offset_bits} bits)",
+            }
+        }
+        if r.kind is .Union {
+            let seen_d = Set.new<u64>()
+            if contains_target_sized_int(unit, f.ty, mut mctx, mut seen_d, 0) {
+                return .Failed {
+                    reason: .NonStandardCallingConv,
+                    message: "union member contains target-sized C integer unsupported in Blood `@repr(C, union)`",
+                }
+            }
+        }
+
+        match map_type(unit, f.ty, .StructField, mut mctx, 0) {
+            .Ok(mt) => {
+                let c_off = f.offset_bits / 8
+                if blood_field_layout(unit, f.ty, mctx, 0) is .Some(bl) {
+                    if r.kind is .Struct {
+                        let placed = round_up_u64(sim_off, bl.align)
+                        if placed != c_off {
+                            return .Failed {
+                                reason: .PackedLayoutMismatch,
+                                message: "C field offset (${c_off}) differs from Blood `@repr(C)` natural offset (${placed})",
+                            }
+                        }
+                        sim_off = placed + bl.size
+                        if bl.align > sim_align {
+                            sim_align = bl.align
+                        }
+                    } else {
+                        if c_off != 0 {
+                            return .Failed {
+                                reason: .PackedLayoutMismatch,
+                                message: "union field has non-zero offset (${c_off})",
+                            }
+                        }
+                        if bl.size > sim_off {
+                            sim_off = bl.size
+                        }
+                        if bl.align > sim_align {
+                            sim_align = bl.align
+                        }
+                    }
+                }
+
+                let f_c_name = owned_or(f.name, "_field_${i}")
+                let f_blood = claim_unique_name(sanitize_ident(f_c_name, "_field_${i}"), mut used_field_names)
+                let f_size = match unit.get_type_view(f.ty) {
+                    .Some(ft) => match ft.layout {
+                        .Some(fl) => fl.size
+                        .None => 0
+                    }
+                    .None => 0
+                }
+                resolved_fields.push(ResolvedRecordField {
+                    blood_name: f_blood,
+                    c_name: f_c_name,
+                    blood_ty: mt.blood_ty,
+                    offset_bytes: c_off,
+                    size_bytes: f_size,
+                })
+            }
+            .Unsupported { reason, detail } => {
+                return .Failed { reason, message: detail }
+            }
+        }
+    }
+
+    let sim_total = round_up_u64(sim_off, sim_align)
+    if sim_total != layout.size || sim_align != layout.align {
+        return .Failed {
+            reason: .PackedLayoutMismatch,
+            message: "C record layout (size=${layout.size}, align=${layout.align}) differs from Blood `@repr(C)` (size=${sim_total}, align=${sim_align})",
+        }
+    }
+
+    .Ok(resolved_fields)
+}
+
+priv fn plan_records_phase(
+    unit: bindgen.ir.TranslationUnit,
+    config: EmitConfig,
+    c_type_spellings: Map<u64, str>,
+    mut mctx: MapperCtx,
+    mut diagnostics: Vec<bindgen.ir.Diagnostic>,
+) -> Vec<EmittedRecord> {
     let record_ids: Vec<bindgen.ir.DeclId> = []
     for id in unit.top_decls {
         let .Some(d) = unit.get_decl_view(id) else { continue }
@@ -1065,6 +284,7 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
         }
     }
 
+    let records: Vec<EmittedRecord> = []
     let phase_b_diags: Vec<bindgen.ir.Diagnostic> = []
     loop {
         records.clear()
@@ -1076,7 +296,7 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
             let .Record(r) = d.kind else { continue }
             let blood_name = mctx.decl_names.get_cloned(id.index()) ?? "AnonRecord_${id.index()}"
             let c_name = owned_or(d.name, blood_name)
-            let c_type_spelling = names.c_type_spellings.get_cloned(id.index()) ?? ""
+            let c_type_spelling = c_type_spellings.get_cloned(id.index()) ?? ""
             if mctx.opaque_records.contains(id.index()) {
                 records.push(EmittedRecord {
                     decl_id: id,
@@ -1127,140 +347,43 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
                 continue
             }
 
-            let resolved_fields: Vec<ResolvedRecordField> = []
-            let failure_reason: Option<(bindgen.ir.UnsupportedReason, str)> = .None
-            let used_field_names = Set.new<str>()
-            let sim_off: u64 = 0
-            let sim_align: u64 = layout.align
-
-            for i in 0..r.fields.len() {
-                let f = r.fields[i]
-                if f.bitfield_width is .Some(w) {
-                    failure_reason = .Some((.Bitfield, "bitfield of width ${w} bits is unsupported in Blood `@repr(C)`"))
-                    break
-                }
-                if f.is_anonymous {
-                    failure_reason = .Some((.AnonymousCompositeField, "anonymous nested struct/union field requires flattening"))
-                    break
-                }
-                if (f.offset_bits % 8) != 0 {
-                    failure_reason = .Some((.Bitfield, "non-byte-aligned field offset (${f.offset_bits} bits)"))
-                    break
-                }
-                if r.kind is .Union {
-                    let seen_d = Set.new<u64>()
-                    if contains_target_sized_int(unit, f.ty, mut mctx, mut seen_d, 0) {
-                        failure_reason = .Some((
-                            .NonStandardCallingConv,
-                            "union member contains target-sized C integer unsupported in Blood `@repr(C, union)`",
-                        ))
-                        break
+            match resolve_record_fields(unit, r, layout, mut mctx) {
+                .Ok(fields) => {
+                    let kind = match r.kind {
+                        .Struct => EmittedRecordKind.Struct { layout, fields }
+                        .Union => EmittedRecordKind.Union { layout, fields }
                     }
-                }
-                match map_type(unit, f.ty, .StructField, mut mctx, 0) {
-                    .Ok(mt) => {
-                        let c_off = f.offset_bits / 8
-                        let b_layout = blood_field_layout(unit, f.ty, mctx, 0)
-                        if b_layout is .Some(bl) {
-                            if r.kind is .Struct {
-                                let placed = round_up_u64(sim_off, bl.align)
-                                if placed != c_off {
-                                    failure_reason = .Some((
-                                        .PackedLayoutMismatch,
-                                        "C field offset (${c_off}) differs from Blood `@repr(C)` natural offset (${placed})",
-                                    ))
-                                    break
-                                }
-                                sim_off = placed + bl.size
-                                if bl.align > sim_align {
-                                    sim_align = bl.align
-                                }
-                            } else {
-                                if c_off != 0 {
-                                    failure_reason = .Some((
-                                        .PackedLayoutMismatch,
-                                        "union field has non-zero offset (${c_off})",
-                                    ))
-                                    break
-                                }
-                                if bl.size > sim_off {
-                                    sim_off = bl.size
-                                }
-                                if bl.align > sim_align {
-                                    sim_align = bl.align
-                                }
-                            }
-                        }
-
-                        let f_c_name = owned_or(f.name, "_field_${i}")
-                        let f_blood = claim_unique_name(sanitize_ident(f_c_name, "_field_${i}"), mut used_field_names)
-                        let f_size = match unit.get_type_view(f.ty) {
-                            .Some(ft) => match ft.layout {
-                                .Some(fl) => fl.size
-                                .None => 0
-                            }
-                            .None => 0
-                        }
-                        resolved_fields.push(ResolvedRecordField {
-                            blood_name: f_blood,
-                            c_name: f_c_name,
-                            blood_ty: mt.blood_ty,
-                            offset_bytes: c_off,
-                            size_bytes: f_size,
-                        })
-                    }
-                    .Unsupported { reason, detail } => {
-                        failure_reason = .Some((reason, detail))
-                        break
-                    }
-                }
-            }
-
-            if failure_reason is .None {
-                let sim_total = round_up_u64(sim_off, sim_align)
-                if sim_total != layout.size || sim_align != layout.align {
-                    failure_reason = .Some((
-                        .PackedLayoutMismatch,
-                        "C record layout (size=${layout.size}, align=${layout.align}) differs from Blood `@repr(C)` (size=${sim_total}, align=${sim_align})",
-                    ))
-                }
-            }
-
-            if failure_reason is .Some((reason, msg)) {
-                if config.opaque_unsupported_structs && layout.size > 0 {
                     records.push(EmittedRecord {
                         decl_id: id,
                         blood_name,
                         c_name,
                         c_type_spelling,
                         doc: d.doc.clone(),
-                        kind: .OpaquePaddedStruct { layout, reason },
-                    })
-                } else {
-                    let _ = mctx.skipped_records.insert(id.index())
-                    mctx.type_cache.clear()
-                    phase_b_diags.push(bindgen.ir.Diagnostic {
-                        severity: .Warning,
-                        symbol: c_name,
-                        reason,
-                        message: msg,
+                        kind,
                     })
                 }
-                continue
+                .Failed { reason, message } => {
+                    if config.opaque_unsupported_structs && layout.size > 0 {
+                        records.push(EmittedRecord {
+                            decl_id: id,
+                            blood_name,
+                            c_name,
+                            c_type_spelling,
+                            doc: d.doc.clone(),
+                            kind: .OpaquePaddedStruct { layout, reason },
+                        })
+                    } else {
+                        let _ = mctx.skipped_records.insert(id.index())
+                        mctx.type_cache.clear()
+                        phase_b_diags.push(bindgen.ir.Diagnostic {
+                            severity: .Warning,
+                            symbol: c_name,
+                            reason,
+                            message,
+                        })
+                    }
+                }
             }
-
-            let kind = match r.kind {
-                .Struct => EmittedRecordKind.Struct { layout, fields: resolved_fields }
-                .Union => EmittedRecordKind.Union { layout, fields: resolved_fields }
-            }
-            records.push(EmittedRecord {
-                decl_id: id,
-                blood_name,
-                c_name,
-                c_type_spelling,
-                doc: d.doc.clone(),
-                kind,
-            })
         }
 
         if mctx.skipped_records.len() == prev_skipped_count {
@@ -1270,14 +393,198 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
     for d in move phase_b_diags {
         diagnostics.push(move d)
     }
+    records
+}
 
-    // Phase C: plan typedefs, functions, and constants now that `skipped_records` is finalized.
+priv fn plan_function_item(
+    unit: bindgen.ir.TranslationUnit,
+    id: bindgen.ir.DeclId,
+    d: view bindgen.ir.Decl,
+    f: view bindgen.ir.FunctionDecl,
+    mut mctx: MapperCtx,
+    mut functions: Vec<EmittedFunction>,
+    mut emitted_symbols: Vec<str>,
+    mut diagnostics: Vec<bindgen.ir.Diagnostic>,
+) {
+    if f.is_variadic {
+        diagnostics.push(bindgen.ir.Diagnostic {
+            severity: .Warning,
+            symbol: f.c_symbol.clone(),
+            reason: .VariadicFunction,
+            message: "variadic C functions (`...`) cannot cross Blood `extern service`",
+        })
+        return
+    }
+    if !(f.conv is .C) {
+        diagnostics.push(bindgen.ir.Diagnostic {
+            severity: .Warning,
+            symbol: f.c_symbol.clone(),
+            reason: .NonStandardCallingConv,
+            message: "non-C calling convention is unsupported",
+        })
+        return
+    }
+
+    let fn_blood_name = mctx.decl_names.get_cloned(id.index()) ?? sanitize_ident(f.c_symbol, "fn_${id.index()}")
+    let mapped_params: Vec<EmittedParam> = []
+    let used_param_names = Set.new<str>()
+
+    for i in 0..f.params.len() {
+        let p = f.params[i]
+        match map_type(unit, p.ty, .FnParam, mut mctx, 0) {
+            .Ok(pm) => {
+                let p_name = claim_unique_name(
+                    sanitize_ident(p.name ?? "arg_${i}", "arg_${i}"),
+                    mut used_param_names,
+                )
+                mapped_params.push(EmittedParam {
+                    blood_name: p_name,
+                    blood_ty: pm.blood_ty,
+                    pass_by_move: pm.pass_by_move,
+                })
+            }
+            .Unsupported { reason, detail } => {
+                diagnostics.push(bindgen.ir.Diagnostic {
+                    severity: .Warning,
+                    symbol: f.c_symbol.clone(),
+                    reason,
+                    message: detail,
+                })
+                return
+            }
+        }
+    }
+
+    let mapped_ret: Option<str> = .None
+    if !is_void_type(unit, f.ret_ty) {
+        match map_type(unit, f.ret_ty, .FnReturn, mut mctx, 0) {
+            .Ok(rm) => mapped_ret = .Some(rm.blood_ty)
+            .Unsupported { reason, detail } => {
+                diagnostics.push(bindgen.ir.Diagnostic {
+                    severity: .Warning,
+                    symbol: f.c_symbol.clone(),
+                    reason,
+                    message: detail,
+                })
+                return
+            }
+        }
+    }
+
+    emitted_symbols.push(f.c_symbol.clone())
+    functions.push(EmittedFunction {
+        decl_id: id,
+        blood_name: fn_blood_name,
+        c_symbol: f.c_symbol.clone(),
+        params: mapped_params,
+        ret_ty: mapped_ret,
+        doc: d.doc.clone(),
+    })
+}
+
+priv fn plan_constant_item(
+    id: bindgen.ir.DeclId,
+    d: view bindgen.ir.Decl,
+    val: view bindgen.ir.ConstantValue,
+    mctx: MapperCtx,
+    mut constants: Vec<EmittedConstant>,
+) {
+    let const_name = mctx.decl_names.get_cloned(id.index()) ?? "CONST_${id.index()}"
+    match val {
+        .Signed(v) => constants.push(EmittedConstant {
+            blood_name: const_name,
+            blood_ty: "i64",
+            value_expr: "${v}",
+            doc: d.doc.clone(),
+        })
+        .Unsigned(v) => constants.push(EmittedConstant {
+            blood_name: const_name,
+            blood_ty: "u64",
+            value_expr: "${v}",
+            doc: d.doc.clone(),
+        })
+        .Float(raw) => constants.push(EmittedConstant {
+            blood_name: const_name,
+            blood_ty: "f64",
+            value_expr: raw.clone(),
+            doc: d.doc.clone(),
+        })
+        .Str(raw) => constants.push(EmittedConstant {
+            blood_name: const_name,
+            blood_ty: "str",
+            value_expr: "\"${escape_blood_string(raw)}\"",
+            doc: d.doc.clone(),
+        })
+    }
+}
+
+/// Plans all Blood emissions, resolves record dependencies and Blood `@repr(C)` layout parity,
+/// and records explicit diagnostics for any skipped/unsupported C items.
+pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> PlannedUnit {
+    let names = build_name_table(unit, config)
+    let included_records = Set.new<u64>()
+    let emitted_enums = Set.new<u64>()
+    let opaque_records = Set.new<u64>()
+    let skipped_records = Set.new<u64>()
+    let record_layouts = Map.new<u64, bindgen.ir.AbiLayout>()
+    let enum_layouts = Map.new<u64, bindgen.ir.AbiLayout>()
+    let diagnostics: Vec<bindgen.ir.Diagnostic> = []
+
+    for d in unit.diagnostics {
+        diagnostics.push(d.clone())
+    }
+
     for id in unit.top_decls {
         let .Some(d) = unit.get_decl_view(id) else { continue }
         if !should_include_decl(d, config) {
             continue
         }
+        match d.kind {
+            .Record(r) => {
+                let _ = included_records.insert(id.index())
+                if !r.is_definition || r.fields.len() == 0 {
+                    opaque_records.insert(id.index())
+                } else if r.layout is .Some(l) {
+                    record_layouts.insert(id.index(), l)
+                }
+            }
+            .Enum(_) => {
+                let _ = emitted_enums.insert(id.index())
+                if compute_enum_layout(unit, id) is .Some(l) {
+                    enum_layouts.insert(id.index(), l)
+                }
+            }
+            .Typedef(_) | .Function(_) | .Constant(_) => {}
+        }
+    }
 
+    let mctx = MapperCtx {
+        decl_names: names.decl_names,
+        elided_typedefs: names.elided_typedefs,
+        included_records,
+        emitted_enums,
+        opaque_records,
+        skipped_records,
+        record_layouts,
+        enum_layouts,
+        type_cache: Map.new(),
+        target_int_cache: Map.new(),
+    }
+
+    let enums = plan_enums(unit, config, names.c_type_spellings, mctx, mut names.used_top_names)
+
+    let records = plan_records_phase(unit, config, names.c_type_spellings, mut mctx, mut diagnostics)
+
+    let typedefs: Vec<EmittedTypedef> = []
+    let functions: Vec<EmittedFunction> = []
+    let constants: Vec<EmittedConstant> = []
+    let emitted_symbols: Vec<str> = []
+
+    for id in unit.top_decls {
+        let .Some(d) = unit.get_decl_view(id) else { continue }
+        if !should_include_decl(d, config) {
+            continue
+        }
         match d.kind {
             .Record(_) | .Enum(_) => {}
             .Typedef(td) => {
@@ -1300,136 +607,18 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
                             })
                         }
                     }
-                    .Unsupported { reason, detail } => {
-                        diagnostics.push(bindgen.ir.Diagnostic {
-                            severity: .Warning,
-                            symbol: owned_or(d.name, blood_name),
-                            reason,
-                            message: detail,
-                        })
-                    }
-                }
-            }
-            .Function(f) => {
-                if f.is_variadic {
-                    diagnostics.push(bindgen.ir.Diagnostic {
+                    .Unsupported { reason, detail } => diagnostics.push(bindgen.ir.Diagnostic {
                         severity: .Warning,
-                        symbol: f.c_symbol.clone(),
-                        reason: .VariadicFunction,
-                        message: "variadic C functions (`...`) cannot cross Blood `extern service`",
-                    })
-                    continue
-                }
-                if !(f.conv is .C) {
-                    diagnostics.push(bindgen.ir.Diagnostic {
-                        severity: .Warning,
-                        symbol: f.c_symbol.clone(),
-                        reason: .NonStandardCallingConv,
-                        message: "non-C calling convention is unsupported",
-                    })
-                    continue
-                }
-
-                let fn_blood_name = mctx.decl_names.get_cloned(id.index()) ?? sanitize_ident(f.c_symbol, "fn_${id.index()}")
-                let mapped_params: Vec<EmittedParam> = []
-                let param_err: Option<(bindgen.ir.UnsupportedReason, str)> = .None
-                let used_param_names = Set.new<str>()
-
-                for i in 0..f.params.len() {
-                    let p = f.params[i]
-                    match map_type(unit, p.ty, .FnParam, mut mctx, 0) {
-                        .Ok(pm) => {
-                            let p_name = claim_unique_name(
-                                sanitize_ident(p.name ?? "arg_${i}", "arg_${i}"),
-                                mut used_param_names,
-                            )
-                            mapped_params.push(EmittedParam {
-                                blood_name: p_name,
-                                blood_ty: pm.blood_ty,
-                                pass_by_move: pm.pass_by_move,
-                            })
-                        }
-                        .Unsupported { reason, detail } => {
-                            param_err = .Some((reason, detail))
-                            break
-                        }
-                    }
-                }
-                if param_err is .Some((reason, msg)) {
-                    diagnostics.push(bindgen.ir.Diagnostic {
-                        severity: .Warning,
-                        symbol: f.c_symbol.clone(),
+                        symbol: owned_or(d.name, blood_name),
                         reason,
-                        message: msg,
-                    })
-                    continue
-                }
-
-                let ret_base = unwrap_typedef_id(unit, f.ret_ty, 0)
-                let is_void_ret = match unit.get_type_view(ret_base) {
-                    .Some(rt) => match rt.kind {
-                        .Scalar { kind } => kind is .Void
-                        .Pointer { .. } | .Array { .. } | .IncompleteArray { .. }
-                        | .TypedefRef { .. } | .RecordRef { .. } | .EnumRef { .. }
-                        | .FunctionProto { .. } | .Unsupported { .. } => false
-                    }
-                    .None => false
-                }
-                let mapped_ret: Option<str> = .None
-                if !is_void_ret {
-                    match map_type(unit, f.ret_ty, .FnReturn, mut mctx, 0) {
-                        .Ok(rm) => mapped_ret = .Some(rm.blood_ty)
-                        .Unsupported { reason, detail } => {
-                            diagnostics.push(bindgen.ir.Diagnostic {
-                                severity: .Warning,
-                                symbol: f.c_symbol.clone(),
-                                reason,
-                                message: detail,
-                            })
-                            continue
-                        }
-                    }
-                }
-
-                emitted_symbols.push(f.c_symbol.clone())
-                functions.push(EmittedFunction {
-                    decl_id: id,
-                    blood_name: fn_blood_name,
-                    c_symbol: f.c_symbol.clone(),
-                    params: mapped_params,
-                    ret_ty: mapped_ret,
-                    doc: d.doc.clone(),
-                })
-            }
-            .Constant(val) => {
-                let const_name = mctx.decl_names.get_cloned(id.index()) ?? "CONST_${id.index()}"
-                match val {
-                    .Signed(v) => constants.push(EmittedConstant {
-                        blood_name: const_name,
-                        blood_ty: "i64",
-                        value_expr: "${v}",
-                        doc: d.doc.clone(),
-                    })
-                    .Unsigned(v) => constants.push(EmittedConstant {
-                        blood_name: const_name,
-                        blood_ty: "u64",
-                        value_expr: "${v}",
-                        doc: d.doc.clone(),
-                    })
-                    .Float(raw) => constants.push(EmittedConstant {
-                        blood_name: const_name,
-                        blood_ty: "f64",
-                        value_expr: raw.clone(),
-                        doc: d.doc.clone(),
-                    })
-                    .Str(raw) => constants.push(EmittedConstant {
-                        blood_name: const_name,
-                        blood_ty: "str",
-                        value_expr: "\"${escape_blood_string(raw)}\"",
-                        doc: d.doc.clone(),
+                        message: detail,
                     })
                 }
             }
+            .Function(f) => plan_function_item(
+                unit, id, d, f, mut mctx, mut functions, mut emitted_symbols, mut diagnostics,
+            )
+            .Constant(val) => plan_constant_item(id, d, val, mctx, mut constants)
         }
     }
 
