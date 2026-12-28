@@ -99,6 +99,30 @@ static int tok_is_punct(CXTranslationUnit tu, CXToken tok, const char *want) {
     return eq;
 }
 
+/* Returns 1 when a `CXCursor_LinkageSpec` begins with `extern "C"`. */
+int32_t blood_clang_linkage_is_c(CXTranslationUnit tu, CXCursor c) {
+    CXSourceRange range = clang_getCursorExtent(c);
+    CXToken *tokens = NULL;
+    unsigned num_tokens = 0;
+    clang_tokenize(tu, range, &tokens, &num_tokens);
+    int is_c = 0;
+    if (tokens && num_tokens >= 2) {
+        CXString s0 = clang_getTokenSpelling(tu, tokens[0]);
+        CXString s1 = clang_getTokenSpelling(tu, tokens[1]);
+        const char *cs0 = clang_getCString(s0);
+        const char *cs1 = clang_getCString(s1);
+        if (cs0 && cs1 && strcmp(cs0, "extern") == 0 && strcmp(cs1, "\"C\"") == 0) {
+            is_c = 1;
+        }
+        clang_disposeString(s0);
+        clang_disposeString(s1);
+    }
+    if (tokens) {
+        clang_disposeTokens(tu, tokens, num_tokens);
+    }
+    return is_c;
+}
+
 /* Extracts single-literal object-like `#define NAME <lit>` or `#define NAME (-<lit>)`. */
 BloodClangMacroToken blood_clang_macro_literal(CXTranslationUnit tu, CXCursor macro_cursor) {
     BloodClangMacroToken out;

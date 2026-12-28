@@ -328,3 +328,49 @@ test "libclang probes multi-token #define expressions and rejects non-constant m
         assert consts.lookup("TOXIC_ALIAS") is .None
     }
 }
+
+test "libclang parses extern C blocks inside C++ headers and excludes C++ linkage" {
+    provide { Libclang, std.mem.Arena, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_cpp_extern_c")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let header = std.path.join(dir.path(), "cpp_mix.hpp")
+        let src = "#include <stdint.h>\n#ifdef __cplusplus\nnamespace cpp_ns { int32_t ns_fn(int32_t x); }\nextern \"C++\" {\n    int32_t cpp_top_fn(int32_t x);\n    struct CppOnly { int32_t a; };\n}\nextern \"C\" {\n#endif\ntypedef struct CWidget {\n    uint32_t id;\n    double weight;\n} CWidget;\ntypedef enum CStatus {\n    C_OK = 0,\n    C_ERR = -1\n} CStatus;\nCStatus c_widget_init(CWidget *w, int32_t seed);\n#ifdef __cplusplus\n}\n#endif\n"
+        std.sys.write_text(header, src)?
+
+        let unit = translate_header(header, ParseOptions {
+            clang_args: ["-x", "c++", "-std=c++17"],
+            skip_function_bodies: true,
+            include_macros: true,
+        })?
+
+        let saw_widget = false
+        let saw_status = false
+        let saw_init = false
+        let saw_cpp_fn = false
+        let saw_cpp_only = false
+
+        for id in unit.top_decls {
+            let d = unit.decls[id.index()]
+            if d.name is .Some(n) {
+                if n == "CWidget" && d.kind is .Record(_) {
+                    saw_widget = true
+                } else if n == "CStatus" && d.kind is .Enum(_) {
+                    saw_status = true
+                } else if n == "c_widget_init" && d.kind is .Function(_) {
+                    saw_init = true
+                } else if n == "cpp_top_fn" || n == "ns_fn" {
+                    saw_cpp_fn = true
+                } else if n == "CppOnly" {
+                    saw_cpp_only = true
+                }
+            }
+        }
+
+        assert saw_widget
+        assert saw_status
+        assert saw_init
+        assert !saw_cpp_fn
+        assert !saw_cpp_only
+    }
+}

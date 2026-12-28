@@ -105,6 +105,66 @@ pub struct Args {
     pub quiet: bool = false
 }
 
+/// Audit existing `.blood` FFI declarations against a C or `extern "C"` C++ header.
+@derive(cli.Command)
+@cli.Command(
+    name: "blood-bindgen check",
+    version: "0.1.0",
+    about: "Audit hand-written or generated .blood FFI bindings against a C / extern \"C\" header",
+)
+pub struct CheckArgs {
+    @cli.Command(positional: true, value_name: "HEADER", help: "Path to the C or C++ header/source (.h, .hpp, .c, .cpp)")
+    pub header: str
+
+    @cli.Command(positional: true, value_name: "BINDINGS", help: "One or more .blood files to audit against HEADER")
+    pub bindings: Vec<str>
+
+    @cli.Command(long: "format", value_name: "FMT", default: "text", help: "Output format: text or json")
+    pub format: str = "text"
+
+    @cli.Command(short: "I", long: "include-dir", value_name: "DIR", help: "Add C/C++ preprocessor include directory")
+    pub include_dir: Vec<str>
+
+    @cli.Command(long: "isystem", value_name: "DIR", help: "Add C/C++ preprocessor system include directory (-isystem)")
+    pub isystem: Vec<str>
+
+    @cli.Command(short: "D", long: "define", value_name: "MACRO", help: "Define preprocessor macro")
+    pub define: Vec<str>
+
+    @cli.Command(long: "std", value_name: "STD", default: "gnu11", help: "Language standard passed to libclang (default: gnu11 for C, c++17 for C++)")
+    pub c_std: str = "gnu11"
+
+    @cli.Command(long: "clang-arg", value_name: "ARG", help: "Forward an extra raw argument to libclang")
+    pub clang_arg: Vec<str>
+
+    @cli.Command(long: "pkg-config", value_name: "PKG", help: "Query compiler flags from pkg-config for PKG (repeatable)")
+    pub pkg_config: Vec<str>
+
+    @cli.Command(long: "allow-prefix", value_name: "PATH", help: "Allow header declarations under PATH inside system include dirs (repeatable)")
+    pub allow_prefix: Vec<str>
+
+    @cli.Command(long: "target", value_name: "TRIPLE", help: "Target triple forwarded to Clang")
+    pub target: Option<str>
+
+    @cli.Command(long: "no-macros", help: "Skip extracting `#define` constants")
+    pub no_macros: bool = false
+
+    @cli.Command(long: "no-macro-probe", help: "Skip probing multi-token `#define` expression macros")
+    pub no_macro_probe: bool = false
+
+    @cli.Command(long: "include-system", help: "Include declarations from system headers")
+    pub include_system: bool = false
+
+    @cli.Command(long: "allow-missing-symbols", help: "Do not error when a bound C symbol is absent from HEADER")
+    pub allow_missing_symbols: bool = false
+
+    @cli.Command(long: "strict", help: "Exit with status 2 if any audit warning is emitted")
+    pub strict: bool = false
+
+    @cli.Command(short: "q", long: "quiet", help: "Suppress non-error output in text mode")
+    pub quiet: bool = false
+}
+
 pub fn build_clang_args(
     c_std: str,
     include_dirs: Vec<str>,
@@ -249,17 +309,85 @@ priv fn merge_str_vecs(a: Vec<str>, b: Vec<str>) -> Vec<str> {
     out
 }
 
-pub fn run_with_args(args: Args) -> u8 needs {
+priv fn is_cpp_source_path(header_path: str) -> bool {
+    header_path.ends_with(".cpp")
+        || header_path.ends_with(".cc")
+        || header_path.ends_with(".cxx")
+        || header_path.ends_with(".hpp")
+        || header_path.ends_with(".hh")
+        || header_path.ends_with(".hxx")
+}
+
+priv fn has_clang_lang_override(extra_args: Vec<str>) -> bool {
+    for a in extra_args {
+        if a == "-x" || a.starts_with("-x") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_clang_args_for_header(
+    header_path: str,
+    c_std: str,
+    include_dirs: Vec<str>,
+    isystem_dirs: Vec<str>,
+    defines: Vec<str>,
+    target: Option<str>,
+    extra_args: Vec<str>,
+) -> Vec<str> {
+    let is_cpp = is_cpp_source_path(header_path) && !has_clang_lang_override(extra_args)
+    let eff_std = if is_cpp && c_std == "gnu11" { "c++17" } else { c_std }
+    let base = build_clang_args(
+        eff_std,
+        include_dirs,
+        isystem_dirs,
+        defines,
+        target,
+        extra_args,
+    )
+    if !is_cpp {
+        return base
+    }
+    let out: Vec<str> = ["-x", "c++"]
+    for a in base {
+        out.push(a.clone())
+    }
+    out
+}
+
+priv struct HeaderParseContext {
+    pkg_cfg: PkgConfigResult
+    effective_inc: Vec<str>
+    effective_isys: Vec<str>
+    effective_def: Vec<str>
+    clang_args: Vec<str>
+    unit: bindgen.ir.TranslationUnit
+}
+
+priv fn resolve_and_parse_header(
+    header_path: str,
+    pkg_configs: Vec<str>,
+    include_dir: Vec<str>,
+    isystem: Vec<str>,
+    define: Vec<str>,
+    c_std: str,
+    clang_arg: Vec<str>,
+    target: Option<str>,
+    allow_prefix: Vec<str>,
+    include_system: bool,
+    include_macros: bool,
+    probe_macros: bool,
+) -> Result<HeaderParseContext, u8> needs {
     bindgen.clang.Libclang,
     std.mem.Arena,
     std.sys.Env,
-    std.sys.Fs,
     std.sys.Process,
     std.sys.Stdio,
 } {
-    let pkg_cfg = if args.pkg_config.len() > 0 {
+    let pkg_cfg = if pkg_configs.len() > 0 {
         let pkg_res: Result<PkgConfigResult, VerifyFailure> = try {
-            let r = query_pkg_config(args.pkg_config)?
+            let r = query_pkg_config(pkg_configs)?
             .Ok(r)
         } catch {
             err => .Err(err)
@@ -268,70 +396,113 @@ pub fn run_with_args(args: Args) -> u8 needs {
             .Ok(cfg) => cfg
             .Err(VerifyFailure.ToolIo { message }) => {
                 std.sys.Stdio.eprintln("blood-bindgen: pkg-config error: ${message}")
-                return 1u8
+                return .Err(1u8)
             }
             .Err(VerifyFailure.CompilerRejected { stderr }) => {
                 std.sys.Stdio.eprintln("blood-bindgen: pkg-config failed: ${stderr}")
-                return 1u8
+                return .Err(1u8)
             }
         }
     } else {
         PkgConfigResult {}
     }
 
-    let effective_inc = merge_str_vecs(pkg_cfg.include_dirs, args.include_dir)
-    let effective_isys = merge_str_vecs(pkg_cfg.isystem_dirs, args.isystem)
-    let effective_def = merge_str_vecs(pkg_cfg.defines, args.define)
-    let effective_extra = merge_str_vecs(pkg_cfg.extra_clang_args, args.clang_arg)
+    let effective_inc = merge_str_vecs(pkg_cfg.include_dirs, include_dir)
+    let effective_isys = merge_str_vecs(pkg_cfg.isystem_dirs, isystem)
+    let effective_def = merge_str_vecs(pkg_cfg.defines, define)
+    let effective_extra = merge_str_vecs(pkg_cfg.extra_clang_args, clang_arg)
 
-    let clang_args = build_clang_args(
-        args.c_std,
+    let clang_args = build_clang_args_for_header(
+        header_path,
+        c_std,
         effective_inc,
         effective_isys,
         effective_def,
-        args.target,
+        target,
         effective_extra,
     )
-    let verify_clang_args: Vec<str> = []
+    let clang_args_copy: Vec<str> = []
     for a in clang_args {
-        verify_clang_args.push(a.clone())
+        clang_args_copy.push(a.clone())
     }
     let parse_opts = bindgen.clang.ParseOptions {
-        clang_args,
+        clang_args: clang_args_copy,
         skip_function_bodies: true,
-        include_macros: !args.no_macros,
-        probe_macros: !args.no_macros && !args.no_macro_probe,
-        include_system_headers: args.include_system,
-        allow_file_prefixes: args.allow_prefix.clone(),
+        include_macros,
+        probe_macros,
+        include_system_headers: include_system,
+        allow_file_prefixes: allow_prefix.clone(),
     }
 
     let unit = try {
-        bindgen.clang.translate_header(args.header, parse_opts)?
+        bindgen.clang.translate_header(header_path, parse_opts)?
     } catch {
         bindgen.clang.Error.IndexCreationFailed => {
             std.sys.Stdio.eprintln("blood-bindgen: failed to create libclang index")
-            return 1u8
+            return .Err(1u8)
         }
         bindgen.clang.Error.InvalidPath { message } => {
             std.sys.Stdio.eprintln("blood-bindgen: ${message}")
-            return 1u8
+            return .Err(1u8)
         }
         bindgen.clang.Error.OutOfMemory => {
             std.sys.Stdio.eprintln("blood-bindgen: libclang ran out of memory")
-            return 1u8
+            return .Err(1u8)
         }
         bindgen.clang.Error.ParseFailed { code, diagnostics } => {
-            std.sys.Stdio.eprintln("blood-bindgen: failed to parse `${args.header}` (code ${code})")
+            std.sys.Stdio.eprintln("blood-bindgen: failed to parse `${header_path}` (code ${code})")
             for d in diagnostics {
                 std.sys.Stdio.eprintln("  ${d}")
             }
-            return 1u8
+            return .Err(1u8)
         }
         inv_err => {
             std.sys.Stdio.eprintln("blood-bindgen: internal IR invariant error: ${format_invariant_error(inv_err)}")
-            return 1u8
+            return .Err(1u8)
         }
     }
+
+    .Ok(HeaderParseContext {
+        pkg_cfg,
+        effective_inc,
+        effective_isys,
+        effective_def,
+        clang_args,
+        unit,
+    })
+}
+
+pub fn run_with_args(args: Args) -> u8 needs {
+    bindgen.clang.Libclang,
+    std.mem.Arena,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let hdr_ctx = match resolve_and_parse_header(
+        args.header,
+        args.pkg_config,
+        args.include_dir,
+        args.isystem,
+        args.define,
+        args.c_std,
+        args.clang_arg,
+        args.target,
+        args.allow_prefix.clone(),
+        args.include_system,
+        !args.no_macros,
+        !args.no_macros && !args.no_macro_probe,
+    ) {
+        .Ok(c) => c
+        .Err(code) => return code
+    }
+    let pkg_cfg = hdr_ctx.pkg_cfg
+    let effective_inc = hdr_ctx.effective_inc
+    let effective_isys = hdr_ctx.effective_isys
+    let effective_def = hdr_ctx.effective_def
+    let verify_clang_args = hdr_ctx.clang_args
+    let unit = hdr_ctx.unit
 
     let include_for_c = std.path.resolve(args.header) catch {
         std.sys.IoError { .. } => args.header.clone()
@@ -486,6 +657,121 @@ pub fn run_with_args(args: Args) -> u8 needs {
     0u8
 }
 
+pub fn run_check_with_args(args: CheckArgs) -> u8 needs {
+    bindgen.clang.Libclang,
+    std.mem.Arena,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    if args.format != "text" && args.format != "json" {
+        std.sys.Stdio.eprintln("blood-bindgen check: invalid --format `${args.format}` (expected `text` or `json`)")
+        return 2u8
+    }
+    if args.bindings.len() == 0 {
+        std.sys.Stdio.eprintln("blood-bindgen check: expected at least one `.blood` file after <HEADER>")
+        return 2u8
+    }
+
+    let parsed_files: Vec<bindgen.codegen.BloodParsedFile> = []
+    for b_path in args.bindings {
+        let src = std.sys.Fs.read_text(b_path) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("blood-bindgen check: failed to read `${path}`: ${kind}")
+                return 1u8
+            }
+            std.Malformed => {
+                std.sys.Stdio.eprintln("blood-bindgen check: `${b_path}` is not valid UTF-8")
+                return 1u8
+            }
+        }
+        parsed_files.push(bindgen.codegen.parse_blood_ffi_file(b_path, src))
+    }
+
+    let hdr_ctx = match resolve_and_parse_header(
+        args.header,
+        args.pkg_config,
+        args.include_dir,
+        args.isystem,
+        args.define,
+        args.c_std,
+        args.clang_arg,
+        args.target,
+        args.allow_prefix,
+        args.include_system,
+        !args.no_macros,
+        !args.no_macros && !args.no_macro_probe,
+    ) {
+        .Ok(c) => c
+        .Err(code) => return code
+    }
+
+    let report = bindgen.codegen.audit_blood_files(
+        hdr_ctx.unit,
+        parsed_files,
+        bindgen.codegen.AuditConfig {
+            allow_missing_external_symbols: args.allow_missing_symbols,
+        },
+    )
+
+    if args.format == "json" {
+        let out_json = bindgen.codegen.render_audit_json(args.header, report)
+        std.sys.Stdio.write_out(out_json) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("blood-bindgen check: failed writing stdout: ${kind}")
+                return 1u8
+            }
+        }
+    } else if !(args.quiet && report.error_count == 0 && report.warning_count == 0) {
+        let out_txt = bindgen.codegen.render_audit_text(args.header, report)
+        std.sys.Stdio.write_out(out_txt) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("blood-bindgen check: failed writing stdout: ${kind}")
+                return 1u8
+            }
+        }
+    }
+
+    if report.error_count > 0 {
+        return 1u8
+    }
+    if args.strict && report.warning_count > 0 {
+        return 2u8
+    }
+    0u8
+}
+
+priv fn tail_args(raw: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..raw.len() {
+        out.push(raw[i].clone())
+    }
+    out
+}
+
+priv fn report_cli_usage(u: cli.Usage, footer: str) -> u8 needs { std.sys.Stdio } {
+    match u.kind {
+        .Help | .Version | .Completion { .. } => {
+            let msg = if (u.kind is .Help) && footer.len() > 0 {
+                "${u.message}\n${footer}"
+            } else {
+                u.message
+            }
+            std.sys.Stdio.write_out(msg) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("blood-bindgen: failed writing stdout")
+                    return 1u8
+                }
+            }
+        }
+        .Error => {
+            std.sys.Stdio.eprintln(u.message)
+        }
+    }
+    u.code
+}
+
 pub fn main() -> u8 {
     provide {
         bindgen.clang.Libclang,
@@ -496,25 +782,28 @@ pub fn main() -> u8 {
         std.sys.SystemStdio,
     } {
         let raw_args = std.os.args()
-        let parsed = try {
-            cli.parse_versioned<Args>("blood-bindgen", VERSION, raw_args)?
-        } catch {
-            cli.Usage { message, code, kind, .. } => {
-                match kind {
-                    .Help | .Version | .Completion { .. } => {
-                        std.sys.Stdio.write_out(message) catch {
-                            std.sys.IoError { .. } => {
-                                std.sys.Stdio.eprintln("blood-bindgen: failed writing stdout")
-                                return 1u8
-                            }
-                        }
-                    }
-                    .Error => {
-                        std.sys.Stdio.eprintln(message)
-                    }
-                }
-                return code
+        if raw_args.len() > 0 && raw_args[0] == "check" {
+            let sub_args = tail_args(raw_args, 1)
+            let parsed_chk = try {
+                cli.parse_versioned<CheckArgs>("blood-bindgen check", VERSION, sub_args)?
+            } catch {
+                u => return report_cli_usage(u, "")
             }
+            return run_check_with_args(parsed_chk)
+        }
+
+        let gen_raw = if raw_args.len() > 0 && raw_args[0] == "generate" {
+            tail_args(raw_args, 1)
+        } else {
+            raw_args
+        }
+        let parsed = try {
+            cli.parse_versioned<Args>("blood-bindgen", VERSION, gen_raw)?
+        } catch {
+            u => return report_cli_usage(
+                u,
+                "Subcommands:\n  generate <HEADER> [OPTIONS]          Generate Blood FFI bindings (default)\n  check <HEADER> <BINDINGS...> [OPTS]  Audit existing .blood FFI files against a C / extern \"C\" header\n",
+            )
         }
         run_with_args(parsed)
     }
