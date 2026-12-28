@@ -1,0 +1,21 @@
+namespace zstd_demo
+
+test "zstd compresses, inspects frame header, decompresses, and flags corrupt input cleanly" {
+    provide { Zstd } {
+        let msg = "blood-bindgen + libzstd roundtrip verification! blood-bindgen + libzstd roundtrip verification!"
+        let out = roundtrip_zstd(msg)
+        let txt = std.text.from_utf8(out)?
+        assert txt == msg
+
+        let bad_frame: [u8] = [1u8, 2u8, 3u8, 4u8]
+        let dst: Vec<u8> = Vec.filled(16, 0u8)
+        let bad = Zstd.ZSTD_decompress(
+            mut dst,
+            std.ffi.CSize.from_u64(16),
+            .Some(bad_frame),
+            std.ffi.CSize.from_u64(4),
+        )
+        assert Zstd.ZSTD_isError(bad) != 0u32
+        assert Zstd.ZSTD_getFrameContentSize(.None, std.ffi.CSize.from_u64(0)) == std.u64.MAX - 1
+    }
+}
