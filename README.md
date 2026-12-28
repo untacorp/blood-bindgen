@@ -80,6 +80,8 @@ blood-bindgen path/to/header.h \
 - `--allow-prefix <PATH>`: Include declarations from headers under `PATH` even when resolved inside system include directories (repeatable).
 - `--symbol-glob <GLOB>`: Emit `ffi: Ffi { symbols: [...] }` wildcard pattern(s) instead of listing every symbol individually.
 - `--slice <FN.PARAM>`: Explicitly map pointer/array buffer parameters (matching `<function_glob>.<param_glob>`) to Blood `@ptr Option<[T]>` (`const`) or `@ptr mut [T]` (`mut`) slices so callers can pass `str`, `[T]`, or `Vec<T>` without `std.Unsafe`. Fails closed if invalid, unmatched, or targeting non-buffer/opaque parameters.
+- `--wrap-c <FILE>` / `--wrap-prefix <PREFIX>`: Emit C wrapper shims into `<FILE>` (default symbol prefix `blood_wrap_`) for `static inline` C helpers, `extern` global variables (getters, array decay getters, and mutable setters), and `--variadic` specializations; automatically adds `c_sources`/`c_flags` and wrapper globs to `--manifest` and syntax-checks the generated C during `--verify`.
+- `--variadic <FN=TYPES>`: Specialize variadic C functions (with `--wrap-c`) into fixed-arity C wrappers + Blood methods (e.g. `--variadic "curl_easy_setopt=long" --variadic "curl_easy_setopt=cstr"`; supported tokens: `i32`, `u32`, `i64`, `u64`, `long`, `ulong`, `size`, `ssize`, `f64`, `cstr`, `ptr`, `mut_ptr`, `void`).
 - `--no-macros`: Skip extracting object-like `#define` numeric, float, and string literal constants.
 - `--opaque-unsupported`: Emit layout-pinned opaque byte-array structs (`priv raw_bytes: [u8; N]`) instead of skipping records with bitfields, Blood-incompatible `@repr(C)` alignment/packing, or union members with target-sized integers.
 - `--include-system` / `--strict` / `-q`: Include all system headers, exit with status `2` on any unsupported declaration diagnostic, or suppress diagnostic summaries on stderr.
@@ -105,13 +107,13 @@ Verified on Linux `x86_64` against `blood-bindgen --verify` and `blood check`:
 ## Known Limitations
 
 - Targets **C ABI** headers (`.h`); C++ headers require a `extern "C"` wrapper.
-- Variadic C functions (`...`, `va_list`), `long double`, `_Complex`, SIMD vectors, and callbacks taking target-sized integers (`CSize`, `CLong`, `CULong`) fail closed with structured warnings.
+- Unspecialized variadic C functions (`...` without matching `--variadic` + `--wrap-c`), `va_list`, `long double`, `_Complex`, SIMD vectors, and callbacks taking target-sized integers (`CSize`, `CLong`, `CULong`) fail closed with structured warnings.
 - Only object-like `#define` numeric, float, and string literals are extracted; function-like macros, multi-token expressions, and macro-generated API declarations (e.g. `fftw3.h`, `pcre2.h`) are not expanded into functions.
 - Generated bindings are raw `extern service` interfaces (`Option<Ptr<T>>`, `Option<MutPtr<T>>`, handles); safe RAII/`linear` wrappers are left to consumer crates.
 
 ## Related Projects & Community
 
-- [`DiegoCraft26/blood-bindgen`](https://github.com/DiegoCraft26/blood-bindgen) — A companion Python-based Blood FFI generator, runtime verifier, and binding auditor (`check` command, `--wrap`, `--pkg-config`, and `@ptr` slice ergonomics) that inspired workflow features such as `--pkg-config` manifest integration and `@ptr` slice parameter opt-in (`--slice`) as we build a 100% Blood-native implementation and reusable Blood packages.
+- [`DiegoCraft26/blood-bindgen`](https://github.com/DiegoCraft26/blood-bindgen) — A companion Python-based Blood FFI generator, runtime verifier, and binding auditor (`check` command, `--wrap`, `--pkg-config`, and `@ptr` slice ergonomics) that inspired workflow features such as `--pkg-config`, `--slice`, and `--wrap-c`/`--variadic` as we build a 100% Blood-native implementation and reusable Blood packages.
 
 ## License
 
