@@ -49,6 +49,7 @@ test "end-to-end: generates Blood FFI, verifies C11 layout with clang, and execu
             allow_prefix: [],
             target: .None,
             symbol_glob: [],
+            slice: [],
             no_macros: false,
             opaque_unsupported: false,
             include_system: false,
@@ -180,6 +181,7 @@ test "cli forwards -std=gnu11, --isystem, and --clang-arg consistently to libcla
             allow_prefix: [],
             target: .None,
             symbol_glob: [],
+            slice: [],
             no_macros: false,
             opaque_unsupported: true,
             include_system: false,
@@ -247,6 +249,7 @@ test "cli manifest emits Link config from -l and -L accepted by blood check" {
             allow_prefix: [],
             target: .None,
             symbol_glob: ["zlibVersion"],
+            slice: [],
             no_macros: false,
             opaque_unsupported: false,
             include_system: false,
@@ -272,6 +275,93 @@ test "cli manifest emits Link config from -l and -L accepted by blood check" {
         } catch {
             std.sys.Nonzero { output } => {
                 std.sys.Stdio.eprintln("blood check rejected manifest:\n${snippet}\n${output.stderr}")
+                assert false
+                return
+            }
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert out.status is .Code(0)
+    }
+}
+
+test "end-to-end --slice generates safe @ptr slice calls without std.Unsafe" {
+    provide {
+        bindgen.clang.Libclang,
+        std.mem.Arena,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+    } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_slice_e2e")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let pkg_dir = std.path.join(dir.path(), "slice_pkg")
+        let src_dir = std.path.join(pkg_dir, "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        let hdr = std.path.join(pkg_dir, "xor_buf.h")
+        let c_src = std.path.join(pkg_dir, "xor_buf.c")
+        std.sys.write_text(
+            hdr,
+            "#include <stddef.h>\n#include <stdint.h>\nsize_t xor_copy(uint8_t *dst, size_t cap, const uint8_t *src, size_t len, uint8_t key);\n",
+        )?
+        std.sys.write_text(
+            c_src,
+            "#include \"xor_buf.h\"\nsize_t xor_copy(uint8_t *dst, size_t cap, const uint8_t *src, size_t len, uint8_t key) {\n    if (!dst || !src) return 0;\n    size_t n = len < cap ? len : cap;\n    for (size_t i = 0; i < n; ++i) dst[i] = (uint8_t)(src[i] ^ key);\n    return n;\n}\n",
+        )?
+
+        let code = run_with_args(Args {
+            header: hdr,
+            output: .Some(std.path.join(src_dir, "bindings.blood")),
+            manifest: .None,
+            verify_c: .None,
+            verify_blood: .None,
+            verify: true,
+            namespace_name: "slice_demo",
+            service_name: "XorApi",
+            strip_prefix: .None,
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            pkg_config: [],
+            lib: [],
+            lib_dir: [],
+            allow_prefix: [],
+            target: .None,
+            symbol_glob: [],
+            slice: ["xor_copy.dst", "xor_copy.src"],
+            no_macros: false,
+            opaque_unsupported: false,
+            include_system: false,
+            strict: true,
+            quiet: true,
+        })
+        assert code == 0u8
+
+        std.sys.write_text(
+            std.path.join(pkg_dir, "package.blood"),
+            "Package {\n    name: \"slice_demo\"\n    src: \"src\"\n    caps: []\n    ffi: Ffi {\n        symbols: [\"xor_*\"]\n        common: Link { c_sources: [\"xor_buf.c\"] }\n    }\n}\n",
+        )?
+        std.sys.write_text(
+            std.path.join(src_dir, "slice_tests.blood"),
+            "namespace slice_demo\n\ntest \"xor_copy runs with @ptr slices and zero std.Unsafe\" {\n    provide { XorApi } {\n        let src: [u8] = \"hi\"\n        let dst: Vec<u8> = Vec.filled(4, 0u8)\n        let n = XorApi.xor_copy(mut dst, std.ffi.CSize.from_u64(4), .Some(src), std.ffi.CSize.from_u64(2), 1u8)\n        assert n.to_u64() == 2\n        assert dst[0] == ('h' ^ 1u8)\n        assert dst[1] == ('i' ^ 1u8)\n        assert XorApi.xor_copy(mut dst, std.ffi.CSize.from_u64(4), .None, std.ffi.CSize.from_u64(2), 1u8).to_u64() == 0\n    }\n}\n",
+        )?
+
+        let test_cmd = std.sys.command("blood")
+        test_cmd.cwd = pkg_dir
+        test_cmd.args = ["test"]
+        let out = try {
+            std.sys.Process.run(test_cmd)?
+        } catch {
+            std.sys.Nonzero { output } => {
+                let b = std.sys.Fs.read_text(std.path.join(src_dir, "bindings.blood"))?
+                std.sys.Stdio.eprintln("=== BINDINGS ===\n${b}\n=== ERR ===\n${output.stderr}\n${output.stdout}")
                 assert false
                 return
             }

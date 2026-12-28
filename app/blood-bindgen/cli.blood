@@ -71,6 +71,9 @@ pub struct Args {
     @cli.Command(long: "symbol-glob", value_name: "GLOB", help: "Emit manifest symbol wildcard(s) instead of enumerating all symbols")
     pub symbol_glob: Vec<str>
 
+    @cli.Command(long: "slice", value_name: "FN.PARAM", help: "Map pointer/array parameter to Blood `@ptr` slice (`Option<[T]>` or `mut [T]`)")
+    pub slice: Vec<str>
+
     @cli.Command(long: "no-macros", help: "Skip extracting `#define` literal constants")
     pub no_macros: bool = false
 
@@ -257,6 +260,7 @@ pub fn run_with_args(args: Args) -> u8 needs {
             lib_dirs: merge_str_vecs(pkg_cfg.lib_dirs, args.lib_dir),
             ld_flags: pkg_cfg.ld_flags,
         },
+        slice_params: args.slice.clone(),
     }
     let bundle = bindgen.codegen.generate(unit, emit_cfg)
 
