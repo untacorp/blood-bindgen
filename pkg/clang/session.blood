@@ -1,0 +1,153 @@
+/// Linear RAII wrappers and safe helper operations over `Libclang`.
+namespace bindgen.clang
+
+pub enum Error {
+    IndexCreationFailed
+    InvalidPath { message: str }
+    ParseFailed { code: i32, diagnostics: Vec<str> }
+    OutOfMemory
+}
+
+pub struct ParseOptions {
+    pub clang_args: Vec<str> = []
+    pub skip_function_bodies: bool = true
+    pub include_macros: bool = true
+    pub include_system_headers: bool = false
+    pub allow_file_prefixes: Vec<str> = []
+}
+
+/// Linear wrapper owning a `CXIndex`. Must be explicitly disposed via `.close()`.
+pub linear struct Index {
+    priv raw: CxIndex
+}
+
+/// Linear wrapper owning a `CXTranslationUnit`. Must be explicitly disposed via `.close()`.
+pub linear struct TranslationUnit {
+    priv raw: CxTranslationUnit
+}
+
+/// Linear wrapper owning a C-allocated cursor list from `shim.c`.
+pub linear struct CursorList {
+    priv raw: CxCursorList
+}
+
+pub fn cx_string_to_str(move s: CxString) -> str needs { Libclang } {
+    defer Libclang.dispose_string(s)
+    match Libclang.get_c_string(s) {
+        .Some(cstr) => cstr.to_str() catch { std.Malformed => "<invalid-utf8>" }
+        .None => ""
+    }
+}
+
+pub fn clang_version() -> str needs { Libclang } {
+    cx_string_to_str(Libclang.get_clang_version())
+}
+
+pub fn Index.open() -> Index needs { Libclang } fails { Error } {
+    match Libclang.create_index(0, 0) {
+        .Some(raw) => Index { raw }
+        .None => fail Error.IndexCreationFailed
+    }
+}
+
+pub fn Index.close(move idx: Index) needs { Libclang } {
+    let Index { raw } = idx
+    Libclang.dispose_index(raw)
+}
+
+pub fn TranslationUnit.open(
+    idx: Index,
+    header_path: str,
+    options: ParseOptions,
+) -> TranslationUnit needs { Libclang, std.mem.Arena } fails { Error } {
+    let c_path = std.ffi.CStr.from_str(header_path) catch {
+        std.Malformed => fail Error.InvalidPath { message: "header path contains interior NUL byte" }
+    }
+
+    // Keep CStr instances alive across `parse_tu` in `arg_cstrs` so `arg_ptrs` remain valid.
+    let arg_cstrs: Vec<std.ffi.CStr> = []
+    let arg_ptrs: Vec<u64> = []
+    for a in options.clang_args {
+        let cs = std.ffi.CStr.from_str(a) catch {
+            std.Malformed => fail Error.InvalidPath { message: "clang arg contains interior NUL byte" }
+        }
+        arg_ptrs.push(cs.as_ptr())
+        arg_cstrs.push(cs)
+    }
+
+    // CXTranslationUnit_DetailedPreprocessingRecord = 0x01, SkipFunctionBodies = 0x40
+    let flags: u32 = 0
+    if options.include_macros {
+        flags = flags | 1u32
+    }
+    if options.skip_function_bodies {
+        flags = flags | 64u32
+    }
+    let tu_opt: Option<CxTranslationUnit> = .None
+    let err = Libclang.parse_tu(idx.raw, c_path, arg_ptrs.view_of(), flags, mut tu_opt)
+    keep_cstrs(arg_cstrs)
+
+    let tu = match tu_opt {
+        .Some(t) => t
+        .None => fail Error.ParseFailed { code: err, diagnostics: [] }
+    }
+
+    let diags: Vec<str> = []
+    let has_error = false
+    let n_diags = Libclang.get_num_diagnostics(tu)
+    let disp_opts = Libclang.default_diagnostic_display_options()
+    for i in 0..n_diags.to_u64() {
+        if Libclang.get_diagnostic(tu, i.to_u32()) is .Some(d) {
+            defer Libclang.dispose_diagnostic(d)
+            let sev = Libclang.get_diagnostic_severity(d)
+            // CXDiagnostic_Error = 3, CXDiagnostic_Fatal = 4
+            if sev >= 3 {
+                has_error = true
+                diags.push(cx_string_to_str(Libclang.format_diagnostic(d, disp_opts)))
+            }
+        }
+    }
+
+    if err != 0 || has_error {
+        Libclang.dispose_translation_unit(tu)
+        fail Error.ParseFailed { code: err, diagnostics: diags }
+    }
+
+    TranslationUnit { raw: tu }
+}
+
+priv fn keep_cstrs(_v: Vec<std.ffi.CStr>) {}
+
+pub fn TranslationUnit.root_cursor(tu: TranslationUnit) -> CxCursor needs { Libclang } {
+    Libclang.get_translation_unit_cursor(tu.raw)
+}
+
+priv fn tu_raw_handle(tu: TranslationUnit) -> CxTranslationUnit {
+    tu.raw
+}
+
+pub fn TranslationUnit.close(move tu: TranslationUnit) needs { Libclang } {
+    let TranslationUnit { raw } = tu
+    Libclang.dispose_translation_unit(raw)
+}
+
+pub fn CursorList.collect_children(move parent: CxCursor) -> CursorList needs { Libclang } fails { Error } {
+    let raw = Libclang.collect_direct_children(parent)
+    if raw.oom != 0 {
+        fail Error.OutOfMemory
+    }
+    CursorList { raw }
+}
+
+pub fn CursorList.len(list: CursorList) -> u64 {
+    list.raw.len
+}
+
+pub fn CursorList.get(list: CursorList, index: u64) -> CxCursor needs { Libclang } {
+    Libclang.cursor_list_get(list.raw, index)
+}
+
+pub fn CursorList.close(move list: CursorList) needs { Libclang } {
+    let CursorList { raw } = list
+    Libclang.cursor_list_free(raw)
+}

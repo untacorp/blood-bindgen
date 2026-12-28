@@ -1,0 +1,685 @@
+namespace bindgen.codegen
+
+@repr(C) @derive(Copy)
+priv struct ProbeKeywordField {
+    pub r#type: i32
+    pub r#match: u64
+}
+
+@repr(C, union) @derive(Copy)
+priv struct ProbeUnion {
+    pub as_u32: u32
+    pub as_f32: f32
+}
+
+@repr(transparent) @derive(Copy)
+priv struct ProbeAlias {
+    pub raw: ProbeKeywordField
+}
+
+priv fn sample_origin(mut unit: bindgen.ir.TranslationUnit) -> bindgen.ir.SourceOrigin {
+    let file = unit.intern_file("widget.h")
+    bindgen.ir.SourceOrigin {
+        file,
+        line: 1,
+        col: 1,
+        is_main_file: true,
+        is_system_header: false,
+    }
+}
+
+test "Blood supports r# keywords, repr(C) unions, and type aliases" {
+    assert std.mem.size_of<ProbeKeywordField>() == 16
+    assert std.mem.size_of<ProbeUnion>() == 4
+    assert std.mem.align_of<ProbeUnion>() == 4
+    assert std.mem.size_of<ProbeAlias>() == 16
+    assert std.mem.size_of<std.ffi.CFn<fn(i32) -> i32>>() == 8
+    assert std.mem.size_of<std.ffi.CSize>() == 8
+    assert std.mem.size_of<bool>() == 1
+}
+
+test "naming avoids wildcard underscore and collides safely" {
+    assert sanitize_ident("_", "arg_0") == "arg_0"
+    assert sanitize_ident("_", "_") == "_unnamed"
+    assert sanitize_ident("type", "x") == "r#type"
+    assert sanitize_type_name("Self", "Anon") == "C_Self"
+    assert sanitize_type_name("Option", "Anon") == "C_Option"
+}
+
+test "codegen lifts anonymous typedef struct and escapes keywords" {
+    let unit = bindgen.ir.TranslationUnit.new("widget.h")
+    let origin = sample_origin(mut unit)
+    let i32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .I32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "int",
+    })
+    let char_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .CharS },
+        layout: .Some(bindgen.ir.AbiLayout { size: 1, align: 1 }),
+        c_spelling: "char",
+    })
+    let cstr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer {
+            pointee: char_ty,
+            pointee_qual: bindgen.ir.Qualifiers { is_const: true },
+        },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const char *",
+    })
+
+    // `typedef struct { int type; const char *name; } WidgetConfig;`
+    let rec_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .None,
+        usr: "c:@SA@WidgetConfig",
+        origin,
+        doc: .Some("Widget configuration."),
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField {
+                    name: .Some("type"),
+                    ty: i32_ty,
+                    offset_bits: 0,
+                    bitfield_width: .None,
+                    is_anonymous: false,
+                },
+                bindgen.ir.RecordField {
+                    name: .Some("name"),
+                    ty: cstr_ty,
+                    offset_bits: 64,
+                    bitfield_width: .None,
+                    is_anonymous: false,
+                },
+            ],
+        }),
+    }, true)
+
+    let rec_ref_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: rec_id },
+        layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 8 }),
+        c_spelling: "WidgetConfig",
+    })
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("WidgetConfig"),
+        usr: "c:widget.h@T@WidgetConfig",
+        origin,
+        doc: .None,
+        kind: .Typedef(bindgen.ir.TypedefDecl { target_ty: rec_ref_ty }),
+    }, true)
+
+    // Opaque handle: `struct Widget;`
+    let opaque_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("Widget"),
+        usr: "c:@S@Widget",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: false,
+            is_packed: false,
+            layout: .None,
+            fields: [],
+        }),
+    }, true)
+
+    let opaque_ptr = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer {
+            pointee: unit.add_type(bindgen.ir.TypeNode {
+                kind: .RecordRef { decl: opaque_id },
+                layout: .None,
+                c_spelling: "struct Widget",
+            }),
+            pointee_qual: bindgen.ir.Qualifiers {},
+        },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "struct Widget *",
+    })
+
+    // `struct Widget *wg_create(WidgetConfig cfg);`
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("wg_create"),
+        usr: "c:@F@wg_create",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "wg_create",
+            ret_ty: opaque_ptr,
+            params: [bindgen.ir.ParamDecl { name: .Some("cfg"), ty: rec_ref_ty }],
+            is_variadic: false,
+            conv: bindgen.ir.CallingConv.C,
+        }),
+    }, true)
+
+    let cfg = EmitConfig {
+        namespace_name: "widget",
+        service_name: "WidgetLib",
+        c_header_include: "widget.h",
+        strip_fn_prefix: .Some("wg_"),
+    }
+    let bundle = generate(unit, cfg)
+
+    assert bundle.diagnostics.len() == 0
+    assert bundle.blood_source.contains("pub struct WidgetConfig")
+    assert bundle.blood_source.contains("pub r#type: i32")
+    assert bundle.blood_source.contains("pub name: std.ffi.Ptr<i8>")
+    assert !bundle.blood_source.contains("pub type WidgetConfig = WidgetConfig")
+    assert bundle.blood_source.contains("fn create(move cfg: WidgetConfig) -> Option<Widget> = \"wg_create\"")
+    assert bundle.verify_c_source.contains("_Static_assert(sizeof(WidgetConfig) == 16")
+    assert bundle.verify_c_source.contains("_Static_assert(offsetof(WidgetConfig, name) == 8")
+    assert bundle.verify_blood_source.contains("assert std.mem.size_of<WidgetConfig>() == 16")
+}
+
+test "codegen fails closed on bitfields and avoids dangling typedef/pointer refs" {
+    let unit = bindgen.ir.TranslationUnit.new("flags.h")
+    let origin = sample_origin(mut unit)
+    let u32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .U32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "unsigned int",
+    })
+    let bit_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("BitFlags"),
+        usr: "c:@S@BitFlags",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+            fields: [bindgen.ir.RecordField {
+                name: .Some("active"),
+                ty: u32_ty,
+                offset_bits: 0,
+                bitfield_width: .Some(1),
+                is_anonymous: false,
+            }],
+        }),
+    }, true)
+
+    let bit_ref = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: bit_id },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "struct BitFlags",
+    })
+    let bit_ptr = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: bit_ref, pointee_qual: bindgen.ir.Qualifiers {} },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "struct BitFlags *",
+    })
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("BitFlagsAlias"),
+        usr: "c:@T@BitFlagsAlias",
+        origin,
+        doc: .None,
+        kind: .Typedef(bindgen.ir.TypedefDecl { target_ty: bit_ref }),
+    }, true)
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("use_flags"),
+        usr: "c:@F@use_flags",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "use_flags",
+            ret_ty: u32_ty,
+            params: [bindgen.ir.ParamDecl { name: .Some("p"), ty: bit_ptr }],
+            is_variadic: false,
+            conv: bindgen.ir.CallingConv.C,
+        }),
+    }, true)
+
+    let strict = generate(unit, EmitConfig {})
+    assert strict.diagnostics.len() == 1
+    assert strict.diagnostics[0].reason is bindgen.ir.UnsupportedReason.Bitfield
+    assert !strict.blood_source.contains("pub struct BitFlags")
+    assert !strict.blood_source.contains("BitFlagsAlias")
+    // Pointer to skipped struct degrades to MutPtr<()> rather than dangling `MutPtr<BitFlags>`.
+    assert strict.blood_source.contains("fn use_flags(p: Option<std.ffi.MutPtr<()>>) -> u32")
+
+    let padded = generate(unit, EmitConfig { opaque_unsupported_structs: true })
+    assert padded.diagnostics.len() == 0
+    assert padded.blood_source.contains("priv raw_bytes: [u8; 4]")
+    assert padded.blood_source.contains("pub struct BitFlagsAlias")
+}
+
+test "codegen detects unflagged C layout mismatch (e.g. #pragma pack(2) or _Alignas)" {
+    let unit = bindgen.ir.TranslationUnit.new("pack.h")
+    let origin = sample_origin(mut unit)
+    let u8_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .U8 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 1, align: 1 }),
+        c_spelling: "uint8_t",
+    })
+    let u32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .U32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "uint32_t",
+    })
+
+    // `#pragma pack(2)`: `is_packed` false, `a` at 0, `b` at byte 2 (16 bits), size 6, align 2.
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("Packed2"),
+        usr: "c:@S@Packed2",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 6, align: 2 }),
+            fields: [
+                bindgen.ir.RecordField {
+                    name: .Some("a"),
+                    ty: u8_ty,
+                    offset_bits: 0,
+                    bitfield_width: .None,
+                    is_anonymous: false,
+                },
+                bindgen.ir.RecordField {
+                    name: .Some("b"),
+                    ty: u32_ty,
+                    offset_bits: 16,
+                    bitfield_width: .None,
+                    is_anonymous: false,
+                },
+            ],
+        }),
+    }, true)
+
+    let strict = generate(unit, EmitConfig {})
+    assert strict.diagnostics.len() == 1
+    assert strict.diagnostics[0].reason is bindgen.ir.UnsupportedReason.PackedLayoutMismatch
+
+    let padded = generate(unit, EmitConfig { opaque_unsupported_structs: true })
+    assert padded.diagnostics.len() == 0
+    assert padded.blood_source.contains("priv raw_bytes: [u8; 6]")
+}
+
+test "codegen deduplicates top-level names across types, enum constants, and #define constants" {
+    let unit = bindgen.ir.TranslationUnit.new("names.h")
+    let origin = sample_origin(mut unit)
+    let u32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .U32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "unsigned int",
+    })
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("Item"),
+        usr: "c:@S@Item",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: false,
+            is_packed: false,
+            layout: .None,
+            fields: [],
+        }),
+    }, true)
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("E"),
+        usr: "c:@E@E",
+        origin,
+        doc: .None,
+        kind: .Enum(bindgen.ir.EnumDecl {
+            is_definition: true,
+            underlying_ty: .Some(u32_ty),
+            layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+            constants: [
+                bindgen.ir.EnumConstant {
+                    name: "Item",
+                    signed_val: -1,
+                    unsigned_val: 4294967295,
+                    is_unsigned: true,
+                },
+            ],
+        }),
+    }, true)
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("Item"),
+        usr: "c:names.h@macro@Item",
+        origin,
+        doc: .None,
+        kind: .Constant(.Signed(7)),
+    }, true)
+
+    let bundle = generate(unit, EmitConfig {})
+    assert bundle.blood_source.contains("pub struct Item {")
+    assert bundle.blood_source.contains("pub const Item_2:")
+    assert bundle.blood_source.contains("pub const Item_3:")
+    assert !bundle.blood_source.contains("pub const Item:")
+}
+
+test "codegen refuses structs with CSize inside C callback parameters" {
+    let unit = bindgen.ir.TranslationUnit.new("cb.h")
+    let origin = sample_origin(mut unit)
+    let size_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .SizeT },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "size_t",
+    })
+    let void_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .Void },
+        layout: .None,
+        c_spelling: "void",
+    })
+    let span_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("Span"),
+        usr: "c:@S@Span",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+            fields: [bindgen.ir.RecordField {
+                name: .Some("len"),
+                ty: size_ty,
+                offset_bits: 0,
+                bitfield_width: .None,
+                is_anonymous: false,
+            }],
+        }),
+    }, true)
+    let span_ref = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: span_id },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "struct Span",
+    })
+    let proto_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .FunctionProto {
+            proto: bindgen.ir.FunctionProto {
+                ret: void_ty,
+                params: [span_ref],
+                is_variadic: false,
+                conv: bindgen.ir.CallingConv.C,
+            },
+        },
+        layout: .None,
+        c_spelling: "void (struct Span)",
+    })
+    let fn_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: proto_ty, pointee_qual: bindgen.ir.Qualifiers {} },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "void (*)(struct Span)",
+    })
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("register_cb"),
+        usr: "c:@F@register_cb",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "register_cb",
+            ret_ty: void_ty,
+            params: [bindgen.ir.ParamDecl { name: .Some("cb"), ty: fn_ptr_ty }],
+            is_variadic: false,
+            conv: bindgen.ir.CallingConv.C,
+        }),
+    }, true)
+
+    let bundle = generate(unit, EmitConfig {})
+    assert bundle.diagnostics.len() == 1
+    assert bundle.diagnostics[0].symbol == "register_cb"
+    assert !bundle.blood_source.contains("fn register_cb")
+}
+
+test "external non-top system records and enums never emit dangling Anon names" {
+    let unit = bindgen.ir.TranslationUnit.new("ext_sys.h")
+    let main_f = unit.intern_file("ext_sys.h")
+    let sys_f = unit.intern_file("/usr/include/sys/select.h")
+    let main_origin = bindgen.ir.SourceOrigin { file: main_f, line: 10, col: 1, is_system_header: false, is_main_file: true }
+    let sys_origin = bindgen.ir.SourceOrigin { file: sys_f, line: 50, col: 1, is_system_header: true, is_main_file: false }
+
+    let i32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .I32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "int",
+    })
+    let void_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .Void },
+        layout: .None,
+        c_spelling: "void",
+    })
+
+    // External anonymous system record (e.g. fd_set) added only as non-top-level decl.
+    let ext_rec = unit.upsert_decl(bindgen.ir.Decl {
+        name: .None,
+        usr: "c:@SA@fd_set",
+        origin: sys_origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 128, align: 8 }),
+            fields: [bindgen.ir.RecordField {
+                name: .Some("bits"),
+                ty: i32_ty,
+                offset_bits: 0,
+                bitfield_width: .None,
+                is_anonymous: false,
+            }],
+        }),
+    }, false)
+    let ext_rec_ref = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: ext_rec },
+        layout: .Some(bindgen.ir.AbiLayout { size: 128, align: 8 }),
+        c_spelling: "fd_set",
+    })
+    let ext_rec_ptr = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer {
+            pointee: ext_rec_ref,
+            pointee_qual: bindgen.ir.Qualifiers {},
+        },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "fd_set *",
+    })
+
+    // External enum not in top_decls.
+    let ext_enum = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("SysMode"),
+        usr: "c:@E@SysMode",
+        origin: sys_origin,
+        doc: .None,
+        kind: .Enum(bindgen.ir.EnumDecl {
+            is_definition: true,
+            underlying_ty: .None,
+            layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+            constants: [],
+        }),
+    }, false)
+    let ext_enum_ref = unit.add_type(bindgen.ir.TypeNode {
+        kind: .EnumRef { decl: ext_enum },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "enum SysMode",
+    })
+
+    // Local typedef aliasing external record should not emit dangling `pub struct LocalFd`.
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("LocalFd"),
+        usr: "c:ext_sys.h@T@LocalFd",
+        origin: main_origin,
+        doc: .None,
+        kind: .Typedef(bindgen.ir.TypedefDecl { target_ty: ext_rec_ref }),
+    }, true)
+
+    // Pointer param degrades cleanly to Option<MutPtr<()>>, external enum param emits `i32`.
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("use_fd"),
+        usr: "c:@F@use_fd",
+        origin: main_origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "use_fd",
+            ret_ty: void_ty,
+            params: [
+                bindgen.ir.ParamDecl { name: .Some("fds"), ty: ext_rec_ptr },
+                bindgen.ir.ParamDecl { name: .Some("mode"), ty: ext_enum_ref },
+            ],
+            is_variadic: false,
+            conv: bindgen.ir.CallingConv.C,
+        }),
+    }, true)
+
+    // By-value external record param must fail closed rather than emitting AnonRecord_*.
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("bad_by_val"),
+        usr: "c:@F@bad_by_val",
+        origin: main_origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "bad_by_val",
+            ret_ty: void_ty,
+            params: [bindgen.ir.ParamDecl { name: .Some("v"), ty: ext_rec_ref }],
+            is_variadic: false,
+            conv: bindgen.ir.CallingConv.C,
+        }),
+    }, true)
+
+    let bundle = generate(unit, EmitConfig {})
+    assert !bundle.blood_source.contains("AnonRecord")
+    assert !bundle.blood_source.contains("AnonEnum")
+    assert !bundle.blood_source.contains("LocalFd")
+    assert bundle.blood_source.contains("fn use_fd(fds: Option<std.ffi.MutPtr<()>>, mode: i32)")
+    assert !bundle.blood_source.contains("fn bad_by_val")
+    assert bundle.diagnostics.len() == 1
+    assert bundle.diagnostics[0].symbol == "bad_by_val"
+}
+
+test "fixed C array parameters decay cleanly to const or mut pointers" {
+    let unit = bindgen.ir.TranslationUnit.new("arr_param.h")
+    let f = unit.intern_file("arr_param.h")
+    let origin = bindgen.ir.SourceOrigin { file: f, line: 5, col: 1, is_system_header: false, is_main_file: true }
+
+    let i32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .I32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "int",
+    })
+    let void_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .Void },
+        layout: .None,
+        c_spelling: "void",
+    })
+    let mut_arr = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Array { elem: i32_ty, len: 2, elem_qual: bindgen.ir.Qualifiers {} },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 4 }),
+        c_spelling: "int [2]",
+    })
+    let const_arr = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Array {
+            elem: i32_ty,
+            len: 4,
+            elem_qual: bindgen.ir.Qualifiers { is_const: true },
+        },
+        layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 4 }),
+        c_spelling: "const int [4]",
+    })
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("pipe_pair"),
+        usr: "c:@F@pipe_pair",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "pipe_pair",
+            ret_ty: void_ty,
+            params: [
+                bindgen.ir.ParamDecl { name: .Some("fds"), ty: mut_arr },
+                bindgen.ir.ParamDecl { name: .Some("cfg"), ty: const_arr },
+            ],
+            is_variadic: false,
+            conv: bindgen.ir.CallingConv.C,
+        }),
+    }, true)
+
+    let bundle = generate(unit, EmitConfig {})
+    assert bundle.diagnostics.len() == 0
+    assert bundle.blood_source.contains("fn pipe_pair(fds: Option<std.ffi.MutPtr<i32>>, cfg: Option<std.ffi.Ptr<i32>>)")
+}
+
+test "C union containing target-sized int fails closed or emits opaque padded storage" {
+    let unit = bindgen.ir.TranslationUnit.new("union_csize.h")
+    let f = unit.intern_file("union_csize.h")
+    let origin = bindgen.ir.SourceOrigin { file: f, line: 1, col: 1, is_system_header: false, is_main_file: true }
+
+    let size_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .SizeT },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "size_t",
+    })
+    let u32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .U32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "uint32_t",
+    })
+    let inner_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("Buf"),
+        usr: "c:@S@Buf",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+            fields: [bindgen.ir.RecordField {
+                name: .Some("len"),
+                ty: size_ty,
+                offset_bits: 0,
+                bitfield_width: .None,
+                is_anonymous: false,
+            }],
+        }),
+    }, true)
+    let inner_ref = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: inner_id },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "struct Buf",
+    })
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("AnyVal"),
+        usr: "c:@U@AnyVal",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Union,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField {
+                    name: .Some("tag"),
+                    ty: u32_ty,
+                    offset_bits: 0,
+                    bitfield_width: .None,
+                    is_anonymous: false,
+                },
+                bindgen.ir.RecordField {
+                    name: .Some("buf"),
+                    ty: inner_ref,
+                    offset_bits: 0,
+                    bitfield_width: .None,
+                    is_anonymous: false,
+                },
+            ],
+        }),
+    }, true)
+
+    let strict = generate(unit, EmitConfig { opaque_unsupported_structs: false })
+    assert !strict.blood_source.contains("pub struct AnyVal")
+    assert strict.diagnostics.len() == 1
+
+    let padded = generate(unit, EmitConfig { opaque_unsupported_structs: true })
+    assert padded.blood_source.contains("raw_bytes: [u8; 8]")
+    assert !padded.blood_source.contains("@repr(C, union)")
+}

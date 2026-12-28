@@ -1,0 +1,11 @@
+/// Auto-generated Blood ABI layout verification tests.
+namespace c_vec
+
+test "generated ABI layouts match C" {
+    assert std.mem.size_of<CVecStatus>() == 4
+    assert std.mem.align_of<CVecStatus>() == 4
+    assert std.mem.size_of<CVecAcc>() == 8
+    assert std.mem.align_of<CVecAcc>() == 8
+    assert std.mem.size_of<Vec2>() == 16
+    assert std.mem.align_of<Vec2>() == 8
+}

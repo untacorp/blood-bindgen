@@ -1,0 +1,7 @@
+/// `bindgen.ir`: pure C ABI intermediate representation stored in flat arenas.
+Package {
+    name: "bindgen.ir"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

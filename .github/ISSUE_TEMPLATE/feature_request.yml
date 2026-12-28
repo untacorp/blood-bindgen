@@ -1,0 +1,20 @@
+name: Feature Request
+description: Propose support for a C construct, CLI option, or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What C library or workflow need motivates this request?
+      description: Explain which header, ABI construct, or workflow gap this addresses.
+    validations:
+      required: true
+
+  - type: textarea
+    id: example
+    attributes:
+      label: Example C input & expected Blood output
+      description: Show the C declaration(s) and how you expect `blood-bindgen` to map or verify them.
+    validations:
+      required: false

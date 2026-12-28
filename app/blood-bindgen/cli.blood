@@ -1,0 +1,325 @@
+/// CLI entrypoint for `blood-bindgen`.
+namespace bindgen.cli
+
+pub const VERSION: str = "0.1.0"
+
+/// Generate ABI-verified Blood FFI bindings from a C header.
+@derive(cli.Command)
+@cli.Command(
+    name: "blood-bindgen",
+    version: "0.1.0",
+    about: "Generate ABI-verified Blood FFI bindings from C headers using libclang",
+)
+pub struct Args {
+    @cli.Command(positional: true, value_name: "HEADER", help: "Path to the C header (.h)")
+    pub header: str
+
+    @cli.Command(short: "o", long: "output", value_name: "FILE", help: "Write Blood bindings to FILE (prints to stdout if omitted)")
+    pub output: Option<str>
+
+    @cli.Command(long: "manifest", value_name: "FILE", help: "Write `ffi: Ffi { symbols: [...] }` manifest snippet to FILE")
+    pub manifest: Option<str>
+
+    @cli.Command(long: "verify-c", value_name: "FILE", help: "Write C11 `_Static_assert` layout verification file to FILE")
+    pub verify_c: Option<str>
+
+    @cli.Command(long: "verify-blood", value_name: "FILE", help: "Write Blood layout test file to FILE")
+    pub verify_blood: Option<str>
+
+    @cli.Command(long: "verify", help: "Run host C compiler on the generated C11 layout verification harness")
+    pub verify: bool = false
+
+    @cli.Command(short: "n", long: "namespace", value_name: "NS", default: "bindings", help: "Target Blood namespace")
+    pub namespace_name: str = "bindings"
+
+    @cli.Command(short: "s", long: "service", value_name: "NAME", default: "Native", help: "Target `extern service` name")
+    pub service_name: str = "Native"
+
+    @cli.Command(long: "strip-prefix", value_name: "PREFIX", help: "Strip C function symbol prefix")
+    pub strip_prefix: Option<str>
+
+    @cli.Command(short: "I", long: "include-dir", value_name: "DIR", help: "Add C preprocessor include directory")
+    pub include_dir: Vec<str>
+
+    @cli.Command(long: "isystem", value_name: "DIR", help: "Add C preprocessor system include directory (-isystem)")
+    pub isystem: Vec<str>
+
+    @cli.Command(short: "D", long: "define", value_name: "MACRO", help: "Define C preprocessor macro")
+    pub define: Vec<str>
+
+    @cli.Command(long: "std", value_name: "STD", default: "gnu11", help: "C language standard passed to libclang and --verify (e.g. gnu11, c11, gnu17)")
+    pub c_std: str = "gnu11"
+
+    @cli.Command(long: "clang-arg", value_name: "ARG", help: "Forward an extra raw argument to libclang and --verify (e.g. --clang-arg=-pthread)")
+    pub clang_arg: Vec<str>
+
+    @cli.Command(long: "allow-prefix", value_name: "PATH", help: "Allow declarations from headers under PATH even inside system include dirs")
+    pub allow_prefix: Vec<str>
+
+    @cli.Command(long: "target", value_name: "TRIPLE", help: "Target triple forwarded to Clang (e.g. x86_64-unknown-linux-gnu)")
+    pub target: Option<str>
+
+    @cli.Command(long: "symbol-glob", value_name: "GLOB", help: "Emit manifest symbol wildcard(s) instead of enumerating all symbols")
+    pub symbol_glob: Vec<str>
+
+    @cli.Command(long: "no-macros", help: "Skip extracting `#define` literal constants")
+    pub no_macros: bool = false
+
+    @cli.Command(long: "opaque-unsupported", help: "Emit layout-pinned opaque byte structs instead of skipping bitfields/packed structs")
+    pub opaque_unsupported: bool = false
+
+    @cli.Command(long: "include-system", help: "Include declarations from system headers")
+    pub include_system: bool = false
+
+    @cli.Command(long: "strict", help: "Exit with status 2 if any C declaration emitted a diagnostic")
+    pub strict: bool = false
+
+    @cli.Command(short: "q", long: "quiet", help: "Suppress diagnostic summary on stderr")
+    pub quiet: bool = false
+}
+
+pub fn build_clang_args(
+    c_std: str,
+    include_dirs: Vec<str>,
+    isystem_dirs: Vec<str>,
+    defines: Vec<str>,
+    target: Option<str>,
+    extra_args: Vec<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let has_std = false
+    for a in extra_args {
+        if a.starts_with("-std=") {
+            has_std = true
+        }
+    }
+    if !has_std && c_std.len() > 0 {
+        out.push("-std=${c_std}")
+    }
+    if target is .Some(triple) {
+        if triple.len() > 0 {
+            out.push("--target=${triple}")
+        }
+    }
+    for d in include_dirs {
+        out.push("-I${d}")
+    }
+    for d in isystem_dirs {
+        out.push("-isystem")
+        out.push(d.clone())
+    }
+    for def in defines {
+        out.push("-D${def}")
+    }
+    for a in extra_args {
+        out.push(a.clone())
+    }
+    out
+}
+
+priv fn header_parent_dir(header_path: str) -> str {
+    std.path.parent(header_path) catch { NotFound => "." }
+}
+
+priv fn format_invariant_error(err: bindgen.ir.InvariantError) -> str {
+    match err {
+        .TypeIdOutOfBounds { id, limit } => "type ${id} >= ${limit}"
+        .DeclIdOutOfBounds { id, limit } => "decl ${id} >= ${limit}"
+        .FileIdOutOfBounds { id, limit } => "file ${id} >= ${limit}"
+        .EmptyUsr { decl_index } => "empty USR at decl ${decl_index}"
+        .UsrMapMismatch { decl_index } => "USR map mismatch at decl ${decl_index}"
+        .DuplicateTopDecl { decl_index } => "duplicate top decl at ${decl_index}"
+        .InvalidLayoutAlign { index, align } => "invalid alignment ${align} at index ${index}"
+        .FieldOffsetOutOfBounds { decl_index, offset_bits, size_bytes } => {
+            "field offset ${offset_bits} bits exceeds size ${size_bytes} bytes at decl ${decl_index}"
+        }
+        .CyclicType { id } => "cyclic type chain at type ${id}"
+        .CyclicRecord { decl_index } => "cyclic by-value record at decl ${decl_index}"
+    }
+}
+
+pub fn run_with_args(args: Args) -> u8 needs {
+    bindgen.clang.Libclang,
+    std.mem.Arena,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let clang_args = build_clang_args(
+        args.c_std,
+        args.include_dir,
+        args.isystem,
+        args.define,
+        args.target,
+        args.clang_arg,
+    )
+    let verify_clang_args: Vec<str> = []
+    for a in clang_args {
+        verify_clang_args.push(a.clone())
+    }
+    let parse_opts = bindgen.clang.ParseOptions {
+        clang_args,
+        skip_function_bodies: true,
+        include_macros: !args.no_macros,
+        include_system_headers: args.include_system,
+        allow_file_prefixes: args.allow_prefix.clone(),
+    }
+
+    let unit = try {
+        bindgen.clang.translate_header(args.header, parse_opts)?
+    } catch {
+        bindgen.clang.Error.IndexCreationFailed => {
+            std.sys.Stdio.eprintln("blood-bindgen: failed to create libclang index")
+            return 1u8
+        }
+        bindgen.clang.Error.InvalidPath { message } => {
+            std.sys.Stdio.eprintln("blood-bindgen: ${message}")
+            return 1u8
+        }
+        bindgen.clang.Error.OutOfMemory => {
+            std.sys.Stdio.eprintln("blood-bindgen: libclang ran out of memory")
+            return 1u8
+        }
+        bindgen.clang.Error.ParseFailed { code, diagnostics } => {
+            std.sys.Stdio.eprintln("blood-bindgen: failed to parse `${args.header}` (code ${code})")
+            for d in diagnostics {
+                std.sys.Stdio.eprintln("  ${d}")
+            }
+            return 1u8
+        }
+        inv_err => {
+            std.sys.Stdio.eprintln("blood-bindgen: internal IR invariant error: ${format_invariant_error(inv_err)}")
+            return 1u8
+        }
+    }
+
+    let include_for_c = std.path.resolve(args.header) catch {
+        std.sys.IoError { .. } => args.header.clone()
+    }
+    let emit_cfg = bindgen.codegen.EmitConfig {
+        namespace_name: args.namespace_name.clone(),
+        service_name: args.service_name.clone(),
+        c_header_include: include_for_c,
+        strip_fn_prefix: args.strip_prefix.clone(),
+        opaque_unsupported_structs: args.opaque_unsupported,
+        include_system_decls: args.include_system || args.allow_prefix.len() > 0,
+        manifest_symbol_globs: args.symbol_glob.clone(),
+    }
+    let bundle = bindgen.codegen.generate(unit, emit_cfg)
+
+    if !args.quiet && bundle.diagnostics.len() > 0 {
+        for d in bundle.diagnostics {
+            std.sys.Stdio.eprintln("blood-bindgen [${d.severity}] ${d.symbol} (${d.reason}): ${d.message}")
+        }
+    }
+
+    if args.verify {
+        let h_dir = header_parent_dir(args.header)
+        let verify_res: Result<(), VerifyFailure> = try {
+            run_c_layout_check(
+                bundle.verify_c_source,
+                h_dir,
+                verify_clang_args,
+            )?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        match verify_res {
+            .Ok(()) => {
+                if !args.quiet {
+                    std.sys.Stdio.eprintln("blood-bindgen: verified C11 ABI layout assertions with clang")
+                }
+            }
+            .Err(VerifyFailure.ToolIo { message }) => {
+                std.sys.Stdio.eprintln("blood-bindgen: verification I/O error: ${message}")
+                return 1u8
+            }
+            .Err(VerifyFailure.CompilerRejected { stderr }) => {
+                std.sys.Stdio.eprintln("blood-bindgen: C11 layout verification failed:\n${stderr}")
+                return 1u8
+            }
+        }
+    }
+
+    if args.output is .Some(out_path) {
+        std.sys.write_text(out_path, bundle.blood_source) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("blood-bindgen: failed to write `${path}`: ${kind}")
+                return 1u8
+            }
+        }
+    } else {
+        std.sys.Stdio.write_out(bundle.blood_source) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("blood-bindgen: failed writing stdout: ${kind}")
+                return 1u8
+            }
+        }
+    }
+
+    if args.manifest is .Some(m_path) {
+        std.sys.write_text(m_path, bundle.manifest_snippet) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("blood-bindgen: failed to write `${path}`: ${kind}")
+                return 1u8
+            }
+        }
+    }
+    if args.verify_c is .Some(vc_path) {
+        std.sys.write_text(vc_path, bundle.verify_c_source) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("blood-bindgen: failed to write `${path}`: ${kind}")
+                return 1u8
+            }
+        }
+    }
+    if args.verify_blood is .Some(vb_path) {
+        std.sys.write_text(vb_path, bundle.verify_blood_source) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("blood-bindgen: failed to write `${path}`: ${kind}")
+                return 1u8
+            }
+        }
+    }
+
+    if args.strict && bundle.diagnostics.len() > 0 {
+        return 2u8
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        bindgen.clang.Libclang,
+        std.mem.Arena,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+    } {
+        let raw_args = std.os.args()
+        let parsed = try {
+            cli.parse_versioned<Args>("blood-bindgen", VERSION, raw_args)?
+        } catch {
+            cli.Usage { message, code, kind, .. } => {
+                match kind {
+                    .Help | .Version | .Completion { .. } => {
+                        std.sys.Stdio.write_out(message) catch {
+                            std.sys.IoError { .. } => {
+                                std.sys.Stdio.eprintln("blood-bindgen: failed writing stdout")
+                                return 1u8
+                            }
+                        }
+                    }
+                    .Error => {
+                        std.sys.Stdio.eprintln(message)
+                    }
+                }
+                return code
+            }
+        }
+        run_with_args(parsed)
+    }
+}

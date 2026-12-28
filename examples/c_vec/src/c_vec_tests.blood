@@ -1,0 +1,35 @@
+namespace c_vec
+
+priv fn sum_xy(move v: Vec2, _ctx: Option<std.ffi.MutPtr<()>>) -> f64 {
+    v.x + v.y
+}
+
+test "generated bindings execute against C library cleanly" {
+    provide { CVecApi } {
+        assert CVEC_MAGIC == 42
+
+        let .Some(acc) = CVecApi.acc_new(2.0) else {
+            assert false
+            return
+        }
+        defer CVecApi.acc_free(.Some(acc))
+
+        assert CVecApi.acc_add(.Some(acc), Vec2 { x: 1.5, y: 2.5 }) == CVEC_OK
+        assert CVecApi.acc_add(.Some(acc), Vec2 { x: 3.0, y: 4.0 }) == CVEC_OK
+        assert CVecApi.acc_sum(.Some(acc)) == 22.0
+
+        assert CVecApi.eval_pair(
+            Vec2 { x: 1.0, y: 2.0 },
+            Vec2 { x: 3.0, y: 4.0 },
+            sum_xy,
+            .None,
+        ) == CVEC_OK
+        assert CVecApi.eval_pair(
+            Vec2 { x: -5.0, y: 1.0 },
+            Vec2 { x: 1.0, y: 1.0 },
+            sum_xy,
+            .None,
+        ) == CVEC_ERR
+        assert CVecApi.visit_pair(.None, sum_xy, .None) == CVEC_ERR
+    }
+}

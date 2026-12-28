@@ -1,0 +1,16 @@
+Package {
+    name: "c_vec"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    src: "src"
+    entry: "c_vec.main"
+    caps: [.Stdio]
+    test_caps: []
+    ffi: Ffi {
+        symbols: ["cvec_*"]
+        common: Link {
+            c_sources: ["native/c_vec.c"]
+            c_flags: ["-std=c11", "-Inative"]
+        }
+    }
+}

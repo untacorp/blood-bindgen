@@ -1,0 +1,155 @@
+/// Raw `libclang` (`clang-c/Index.h`) and `shim.c` ABI declarations.
+namespace bindgen.clang
+
+/// `CXString` from `clang-c/CXString.h` (16 bytes on LP64).
+@repr(C) @derive(Copy)
+pub struct CxString {
+    pub data: u64
+    pub private_flags: u32
+}
+
+/// `CXCursor` from `clang-c/Index.h` (32 bytes on LP64).
+@repr(C) @derive(Copy)
+pub struct CxCursor {
+    pub kind: i32
+    pub xdata: i32
+    pub data0: u64
+    pub data1: u64
+    pub data2: u64
+}
+
+/// `CXType` from `clang-c/Index.h` (24 bytes on LP64).
+@repr(C) @derive(Copy)
+pub struct CxType {
+    pub kind: i32
+    pub data0: u64
+    pub data1: u64
+}
+
+/// `CXSourceLocation` from `clang-c/CXSourceLocation.h` (24 bytes on LP64).
+@repr(C) @derive(Copy)
+pub struct CxSourceLocation {
+    pub ptr_data0: u64
+    pub ptr_data1: u64
+    pub int_data: u32
+}
+
+/// `BloodClangCursorList` returned by `shim.c` (24 bytes on LP64).
+@repr(C) @derive(Copy)
+pub struct CxCursorList {
+    pub raw_ptr: u64
+    pub len: u64
+    pub oom: i32
+    pub pad: i32
+}
+
+/// `BloodClangMacroToken` returned by `shim.c` (24 bytes on LP64).
+@repr(C) @derive(Copy)
+pub struct CxMacroToken {
+    pub spelling: CxString
+    pub has_literal: i32
+    pub is_negative: i32
+}
+
+@repr(transparent) @derive(Copy)
+pub struct CxIndex {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+pub struct CxTranslationUnit {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+pub struct CxFile {
+    priv raw: u64
+}
+
+@repr(transparent) @derive(Copy)
+pub struct CxDiagnostic {
+    priv raw: u64
+}
+
+pub extern service Libclang {
+    fn get_clang_version() -> CxString = "clang_getClangVersion"
+    fn get_c_string(move s: CxString) -> Option<std.ffi.CStr> = "clang_getCString"
+    fn dispose_string(move s: CxString) = "clang_disposeString"
+
+    fn create_index(exclude_decls_from_pch: i32, display_diagnostics: i32) -> Option<CxIndex> = "clang_createIndex"
+    fn dispose_index(index: CxIndex) = "clang_disposeIndex"
+    fn dispose_translation_unit(tu: CxTranslationUnit) = "clang_disposeTranslationUnit"
+
+    fn parse_tu(
+        index: CxIndex,
+        source_filename: std.ffi.CStr,
+        arg_ptrs: [u64],
+        options: u32,
+        mut out_tu: Option<CxTranslationUnit>,
+    ) -> i32 = "blood_clang_parse_tu"
+
+    fn get_num_diagnostics(tu: CxTranslationUnit) -> u32 = "clang_getNumDiagnostics"
+    fn get_diagnostic(tu: CxTranslationUnit, idx: u32) -> Option<CxDiagnostic> = "clang_getDiagnostic"
+    fn dispose_diagnostic(diag: CxDiagnostic) = "clang_disposeDiagnostic"
+    fn get_diagnostic_severity(diag: CxDiagnostic) -> i32 = "clang_getDiagnosticSeverity"
+    fn default_diagnostic_display_options() -> u32 = "clang_defaultDiagnosticDisplayOptions"
+    fn format_diagnostic(diag: CxDiagnostic, options: u32) -> CxString = "clang_formatDiagnostic"
+
+    fn get_translation_unit_cursor(tu: CxTranslationUnit) -> CxCursor = "clang_getTranslationUnitCursor"
+    fn cursor_is_definition(move c: CxCursor) -> u32 = "clang_isCursorDefinition"
+    fn cursor_get_storage_class(move c: CxCursor) -> i32 = "clang_Cursor_getStorageClass"
+    fn cursor_is_function_inlined(move c: CxCursor) -> u32 = "clang_Cursor_isFunctionInlined"
+    fn cursor_is_anonymous(move c: CxCursor) -> u32 = "clang_Cursor_isAnonymous"
+    fn cursor_is_anonymous_record(move c: CxCursor) -> u32 = "clang_Cursor_isAnonymousRecordDecl"
+    fn get_cursor_spelling(move c: CxCursor) -> CxString = "clang_getCursorSpelling"
+    fn get_cursor_usr(move c: CxCursor) -> CxString = "clang_getCursorUSR"
+    fn get_cursor_brief_comment(move c: CxCursor) -> CxString = "clang_Cursor_getBriefCommentText"
+
+    fn get_cursor_location(move c: CxCursor) -> CxSourceLocation = "clang_getCursorLocation"
+    fn location_is_from_main_file(move loc: CxSourceLocation) -> i32 = "clang_Location_isFromMainFile"
+    fn location_is_in_system_header(move loc: CxSourceLocation) -> i32 = "clang_Location_isInSystemHeader"
+    fn get_spelling_location(
+        move loc: CxSourceLocation,
+        mut file: Option<CxFile>,
+        mut line: u32,
+        mut column: u32,
+        mut offset: u32,
+    ) = "clang_getSpellingLocation"
+    fn get_file_name(f: CxFile) -> CxString = "clang_getFileName"
+
+    fn get_cursor_type(move c: CxCursor) -> CxType = "clang_getCursorType"
+    fn get_cursor_result_type(move c: CxCursor) -> CxType = "clang_getCursorResultType"
+    fn get_typedef_underlying_type(move c: CxCursor) -> CxType = "clang_getTypedefDeclUnderlyingType"
+    fn get_enum_integer_type(move c: CxCursor) -> CxType = "clang_getEnumDeclIntegerType"
+    fn get_enum_constant_val(move c: CxCursor) -> i64 = "clang_getEnumConstantDeclValue"
+    fn get_enum_constant_uval(move c: CxCursor) -> u64 = "clang_getEnumConstantDeclUnsignedValue"
+    fn cursor_is_bitfield(move c: CxCursor) -> u32 = "clang_Cursor_isBitField"
+    fn get_field_bit_width(move c: CxCursor) -> i32 = "clang_getFieldDeclBitWidth"
+    fn cursor_get_offset_of_field(move c: CxCursor) -> i64 = "clang_Cursor_getOffsetOfField"
+    fn cursor_get_num_args(move c: CxCursor) -> i32 = "clang_Cursor_getNumArguments"
+    fn cursor_get_arg(move c: CxCursor, i: u32) -> CxCursor = "clang_Cursor_getArgument"
+
+    fn get_type_spelling(move t: CxType) -> CxString = "clang_getTypeSpelling"
+    fn get_typedef_name(move t: CxType) -> CxString = "clang_getTypedefName"
+    fn get_pointee_type(move t: CxType) -> CxType = "clang_getPointeeType"
+    fn get_named_type(move t: CxType) -> CxType = "clang_Type_getNamedType"
+    fn get_modified_type(move t: CxType) -> CxType = "clang_Type_getModifiedType"
+    fn get_type_declaration(move t: CxType) -> CxCursor = "clang_getTypeDeclaration"
+    fn is_const_qualified(move t: CxType) -> u32 = "clang_isConstQualifiedType"
+    fn is_volatile_qualified(move t: CxType) -> u32 = "clang_isVolatileQualifiedType"
+    fn is_restrict_qualified(move t: CxType) -> u32 = "clang_isRestrictQualifiedType"
+    fn get_array_element_type(move t: CxType) -> CxType = "clang_getArrayElementType"
+    fn get_array_size(move t: CxType) -> i64 = "clang_getArraySize"
+    fn get_result_type(move t: CxType) -> CxType = "clang_getResultType"
+    fn get_num_arg_types(move t: CxType) -> i32 = "clang_getNumArgTypes"
+    fn get_arg_type(move t: CxType, i: u32) -> CxType = "clang_getArgType"
+    fn is_function_variadic(move t: CxType) -> u32 = "clang_isFunctionTypeVariadic"
+    fn get_calling_conv(move t: CxType) -> i32 = "clang_getFunctionTypeCallingConv"
+    fn type_get_size_of(move t: CxType) -> i64 = "clang_Type_getSizeOf"
+    fn type_get_align_of(move t: CxType) -> i64 = "clang_Type_getAlignOf"
+
+    fn collect_direct_children(move parent: CxCursor) -> CxCursorList = "blood_clang_collect_direct_children"
+    fn cursor_list_get(move list: CxCursorList, index: u64) -> CxCursor = "blood_clang_cursor_list_get"
+    fn cursor_list_free(move list: CxCursorList) = "blood_clang_cursor_list_free"
+    fn macro_literal(tu: CxTranslationUnit, move cursor: CxCursor) -> CxMacroToken = "blood_clang_macro_literal"
+}

@@ -1,0 +1,61 @@
+/// Verification runner invoking the host C compiler on generated `_Static_assert` harnesses.
+namespace bindgen.cli
+
+pub enum VerifyFailure {
+    ToolIo { message: str }
+    CompilerRejected { stderr: str }
+}
+
+priv fn resolve_c_compiler() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_CC") is .Some(cc) {
+        if cc.len() > 0 {
+            return cc
+        }
+    }
+    "clang"
+}
+
+/// Writes `verify_c_source` into a temporary file and checks all `_Static_assert` layout
+/// assertions using the host C compiler (`$BLOOD_CC` or `clang -fsyntax-only` with matching
+/// dialect and preprocessor flags).
+pub fn run_c_layout_check(
+    c_source: str,
+    header_dir: str,
+    clang_args: Vec<str>,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { VerifyFailure } {
+    let tmp = std.test.TempDir.with_prefix("blood_bindgen_verify") catch {
+        std.sys.IoError { kind, path } => fail VerifyFailure.ToolIo {
+            message: "failed to create temp dir `${path}`: ${kind}",
+        }
+    }
+    defer std.test.TempDir.close_quiet(move tmp)
+
+    let verify_c_path = std.path.join(tmp.path(), "verify_layout.c")
+    std.sys.write_text(verify_c_path, c_source) catch {
+        std.sys.IoError { kind, path } => fail VerifyFailure.ToolIo {
+            message: "failed to write `${path}`: ${kind}",
+        }
+    }
+
+    let args: Vec<str> = ["-fsyntax-only"]
+    if header_dir.len() > 0 {
+        args.push("-I${header_dir}")
+    }
+    for a in clang_args {
+        args.push(a.clone())
+    }
+    args.push(verify_c_path)
+
+    let cc = resolve_c_compiler()
+    let cmd = std.sys.command(cc)
+    cmd.args = args
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => fail VerifyFailure.CompilerRejected { stderr: output.stderr }
+        std.sys.IoError { kind, path } => fail VerifyFailure.ToolIo {
+            message: "failed to run C compiler (`${path}`): ${kind}",
+        }
+    }
+    let _ = out
+}

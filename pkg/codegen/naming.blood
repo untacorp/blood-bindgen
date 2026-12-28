@@ -1,0 +1,91 @@
+/// Identifier sanitization and Blood keyword escaping for C declarations.
+namespace bindgen.codegen
+
+/// Returns `true` when `name` is a Blood keyword (`Keyword`, `ExprHead`, `ContextWord`, or `TypeHead`)
+/// requiring `r#` escaping when used as an identifier.
+pub fn is_blood_keyword(name: str) -> bool {
+    match name {
+        "_" | "as" | "assert" | "all" | "break" | "buf" | "bundle" | "catch" | "const"
+        | "continue" | "copy" | "default" | "defer" | "dyn" | "else" | "ensures"
+        | "enum" | "errdefer" | "extern" | "fail" | "fails" | "false" | "fn"
+        | "for" | "fork" | "from" | "if" | "impl" | "in" | "is" | "layer" | "let"
+        | "linear" | "loop" | "match" | "move" | "mut" | "namespace" | "needs"
+        | "priv" | "prop" | "provide" | "pub" | "quote" | "race" | "race_ok"
+        | "recur" | "region" | "requires" | "return" | "scope" | "self" | "service"
+        | "shareable" | "simd" | "struct" | "test" | "trait" | "true" | "try"
+        | "type" | "view" | "where" | "while" | "with_timeout" => true
+        _ => false
+    }
+}
+
+/// Returns `true` when `name` collides with Blood `@prelude` names or un-escapable `Self`.
+pub fn is_prelude_collision(name: str) -> bool {
+    match name {
+        "Self" | "String" | "Substring"
+        | "Option" | "Result" | "Vec" | "Map" | "Set" | "Ordering" | "NotFound"
+        | "Eq" | "Copy" | "Clone" | "Ord" | "Hash" | "Show" | "Default"
+        | "Discard" | "Storable" | "Shared" | "Mutex" | "Atomic" | "Box" => true
+        _ => false
+    }
+}
+
+priv fn is_ascii_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ascii_ident_continue(b: u8) -> bool {
+    is_ascii_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+/// Normalizes a C identifier into a valid Blood identifier, escaping keywords with `r#`.
+pub fn sanitize_ident(raw: str, fallback: str) -> str {
+    if raw.len() == 0 {
+        return fallback.clone()
+    }
+    let out = std.text.Builder.with_capacity(raw.len() + 4)
+    let first = raw.byte(0)
+    if !is_ascii_ident_start(first) {
+        out.push_byte('_')
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 128 && is_ascii_ident_continue(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let clean = out.finish()
+    if clean == "_" {
+        return if fallback == "_" || fallback.len() == 0 { "_unnamed" } else { fallback.clone() }
+    }
+    if is_blood_keyword(clean) {
+        return "r#${clean}"
+    }
+    clean
+}
+
+/// Sanitizes a top-level type name, avoiding collisions with Blood `@prelude` types and `Self`.
+pub fn sanitize_type_name(raw: str, fallback: str) -> str {
+    if is_prelude_collision(raw) {
+        return "C_${raw}"
+    }
+    let clean = sanitize_ident(raw, fallback)
+    if is_prelude_collision(clean) {
+        return "C_${clean}"
+    }
+    clean
+}
+
+/// Strips `prefix` from a C symbol when doing so leaves a valid non-empty identifier.
+pub fn strip_prefix_ident(raw: str, prefix: Option<str>) -> str {
+    if prefix is .Some(p) {
+        if p.len() > 0 && raw.starts_with(p) && raw.len() > p.len() {
+            let rest = raw[p.len()..raw.len()]
+            if is_ascii_ident_start(rest.byte(0)) {
+                return sanitize_ident(rest, raw)
+            }
+        }
+    }
+    sanitize_ident(raw, raw)
+}

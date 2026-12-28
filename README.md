@@ -1,0 +1,103 @@
+# `blood-bindgen`
+
+ABI-verified C header to Blood (`v0.0.25`) FFI binding generator backed by `libclang`.
+
+## Prerequisites
+
+- **Blood toolchain:** `0.0.25` (pinned in [`workspace.blood`](workspace.blood))
+- **Platform & C toolchain:** Currently targets Linux (`x86_64`) with **LLVM / `libclang` 22** (`clang`, `libclang-22-dev`)
+
+> [!NOTE]
+> [`pkg/clang/package.blood`](pkg/clang/package.blood) currently configures `-I/usr/lib/llvm-22/include` and `libs: ["clang-22"]` for Linux. Update those fields if linking against another system LLVM installation path.
+
+## Workspace Architecture
+
+- [`pkg/ir`](pkg/ir/package.blood) (`bindgen.ir`, `caps: []`): Pure flat-arena C ABI intermediate representation with typed ordinal IDs (`TypeId`, `DeclId`, `FileId`), source path interning, USR deduplication, explicit `UnsupportedReason` diagnostics, and structural/cycle/layout invariant validation.
+- [`pkg/codegen`](pkg/codegen/package.blood) (`bindgen.codegen`, `caps: []`): Pure deterministic IR-to-Blood translator with Blood `@repr(C)` layout parity checking, fixed-point skipped-record dependency pruning, external type degradation, C array parameter decay, shared top-level symbol collision avoidance, `Ffi { symbols }` snippet emitter, and dual C11 `_Static_assert` + Blood `size_of`/`align_of` verification harness generator.
+- [`pkg/clang`](pkg/clang/package.blood) (`bindgen.clang`): Isolated `libclang-22` FFI boundary (`shim.c` dynamic cursor collector + `CXString`/token cleanup, `linear` RAII wrappers, `CxTypeKey` memoization, `#define` literal extraction, and `static`/`inline` filtering) producing validated `bindgen.ir.TranslationUnit` values.
+- [`app/blood-bindgen`](app/blood-bindgen/package.blood) (`blood-bindgen`, entry `bindgen.cli.main`): CLI tool (`std.cli`) and C layout cross-verification runner (`$BLOOD_CC` or `clang -fsyntax-only`, sharing `--std`, `--target`, `-I`, `--isystem`, `-D`, and `--clang-arg` with `libclang`).
+
+See [`docs/architecture.md`](docs/architecture.md) for invariants and verified Blood C-ABI rules.
+
+## Build & Verify
+
+```sh
+blood check
+blood lint
+blood test
+blood build bindgen.cli.main -o ./blood-bindgen
+```
+
+## Quick Start
+
+A complete self-contained example lives in [`examples/c_vec`](examples/c_vec/README.md):
+
+```sh
+./blood-bindgen examples/c_vec/native/c_vec.h \
+  -o examples/c_vec/src/bindings.blood \
+  --verify \
+  --verify-blood examples/c_vec/src/layout_tests.blood \
+  --namespace c_vec \
+  --service CVecApi \
+  --strip-prefix cvec_ \
+  --symbol-glob "cvec_*"
+
+(cd examples/c_vec && blood check && blood test && blood run)
+```
+
+## Usage & Options
+
+```sh
+blood-bindgen path/to/header.h \
+  -o bindings.blood \
+  --namespace mylib \
+  --service MyLib \
+  --strip-prefix mylib_ \
+  --symbol-glob "mylib_*" \
+  --verify \
+  --verify-c verify_layout.c \
+  --verify-blood verify_layout_tests.blood \
+  --manifest ffi_symbols.txt
+```
+
+### Key Options
+
+- `--std <STD>`: C language standard passed identically to `libclang` and `--verify` layout checks (default: `gnu11`).
+- `-I <DIR>` / `--isystem <DIR>` / `-D <MACRO>` / `--clang-arg <ARG>`: Preprocessor and compiler arguments forwarded consistently to AST parsing and `--verify`.
+- `--target <TRIPLE>`: Forward target triple to Clang AST parsing and `--verify` layout checks (`$BLOOD_CC` overrides the C compiler binary, defaulting to `clang`).
+- `--allow-prefix <PATH>`: Include declarations from headers under `PATH` even when resolved inside system include directories (repeatable).
+- `--symbol-glob <GLOB>`: Emit `ffi: Ffi { symbols: [...] }` wildcard pattern(s) instead of listing every symbol individually.
+- `--no-macros`: Skip extracting object-like `#define` numeric, float, and string literal constants.
+- `--opaque-unsupported`: Emit layout-pinned opaque byte-array structs (`priv raw_bytes: [u8; N]`) instead of skipping records with bitfields, Blood-incompatible `@repr(C)` alignment/packing, or union members with target-sized integers.
+- `--include-system` / `--strict` / `-q`: Include all system headers, exit with status `2` on any unsupported declaration diagnostic, or suppress diagnostic summaries on stderr.
+
+## Tested System Headers (`0.1.0`)
+
+Verified on Linux `x86_64` against `blood-bindgen --verify` and `blood check`:
+
+| Header | Flags Used | Generated Functions / Constants |
+|---|---|---|
+| `/usr/include/lz4.h` | default | 44 fns, 9 consts |
+| `/usr/include/zstd.h` | `--opaque-unsupported` | 68 fns, 106 consts |
+| `/usr/include/zlib.h` | `--opaque-unsupported` | 86 fns, 38 consts |
+| `/usr/include/sqlite3.h` | `--opaque-unsupported` | 287 fns, 424 consts |
+| `/usr/include/expat.h` | `--opaque-unsupported` | 68 fns, 87 consts |
+| `/usr/include/png.h` | `--opaque-unsupported` | 251 fns, 216 consts |
+| `/usr/include/x86_64-linux-gnu/curl/curl.h` | `-I... --isystem ... --allow-prefix ... --opaque-unsupported` | 81 fns, 946 consts |
+| `/usr/include/uv.h` | `--allow-prefix /usr/include/uv --opaque-unsupported` | 313 fns, 264 consts |
+| `/usr/include/archive.h` | `--allow-prefix ... --opaque-unsupported` | 282 fns, 75 consts |
+| `/usr/include/cairo/cairo.h` | `--allow-prefix /usr/include/cairo --opaque-unsupported` | 339 fns, 232 consts |
+| `/usr/include/SDL3/SDL.h` | `--allow-prefix /usr/include/SDL3 --opaque-unsupported` | 1209 fns, 2076 consts |
+
+## Known Limitations
+
+- Targets **C ABI** headers (`.h`); C++ headers require a `extern "C"` wrapper.
+- Variadic C functions (`...`, `va_list`), `long double`, `_Complex`, SIMD vectors, and callbacks taking target-sized integers (`CSize`, `CLong`, `CULong`) fail closed with structured warnings.
+- Only object-like `#define` numeric, float, and string literals are extracted; function-like macros, multi-token expressions, and macro-generated API declarations (e.g. `fftw3.h`, `pcre2.h`) are not expanded into functions.
+- Generated bindings are raw `extern service` interfaces (`Option<Ptr<T>>`, `Option<MutPtr<T>>`, handles); safe RAII/`linear` wrappers are left to consumer crates.
+
+## License
+
+[`LICENSE`](LICENSE) — MIT License, matching the Blood project ecosystem.
+
+Generated `.blood` binding files emitted by `blood-bindgen` carry no license restrictions from `blood-bindgen` itself; they remain subject only to your own project and upstream C header terms.

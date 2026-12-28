@@ -1,0 +1,88 @@
+/// Emits dual C11 and Blood ABI layout verification harnesses (`sizeof`, `alignof`, `offsetof`).
+namespace bindgen.codegen
+
+/// Emits a C11 program using `_Static_assert` against the original C header to verify that
+/// the IR's recorded `sizeof`, `_Alignof`, and `offsetof` values match the host C compiler.
+pub fn render_verify_c(plan: PlannedUnit) -> str {
+    let out = std.text.Builder.with_capacity(2048)
+    out.push_str("/* Auto-generated C11 ABI layout verification harness */\n")
+    out.push_str("#include <stddef.h>\n")
+    out.push_str("#include <stdint.h>\n")
+    if plan.config.c_header_include.len() > 0 {
+        out.push_str("#include \"${plan.config.c_header_include}\"\n")
+    }
+    out.push_str("\n")
+
+    for e in plan.enums {
+        if e.layout is .Some(l) && e.c_type_spelling.len() > 0 {
+            out.push_str("_Static_assert(sizeof(${e.c_type_spelling}) == ${l.size}, \"enum ${e.c_name}: size mismatch\");\n")
+            out.push_str("_Static_assert(_Alignof(${e.c_type_spelling}) == ${l.align}, \"enum ${e.c_name}: align mismatch\");\n")
+        }
+    }
+
+    for r in plan.records {
+        if r.c_type_spelling.len() == 0 {
+            continue
+        }
+        match r.kind {
+            .OpaqueHandle => {}
+            .OpaquePaddedStruct { layout, .. } => {
+                out.push_str("_Static_assert(sizeof(${r.c_type_spelling}) == ${layout.size}, \"${r.c_name}: opaque size mismatch\");\n")
+                out.push_str("_Static_assert(_Alignof(${r.c_type_spelling}) == ${layout.align}, \"${r.c_name}: opaque align mismatch\");\n")
+            }
+            .Struct { layout, fields } => {
+                out.push_str("_Static_assert(sizeof(${r.c_type_spelling}) == ${layout.size}, \"struct ${r.c_name}: size mismatch\");\n")
+                out.push_str("_Static_assert(_Alignof(${r.c_type_spelling}) == ${layout.align}, \"struct ${r.c_name}: align mismatch\");\n")
+                for f in fields {
+                    out.push_str("_Static_assert(offsetof(${r.c_type_spelling}, ${f.c_name}) == ${f.offset_bytes}, \"struct ${r.c_name}.${f.c_name}: offset mismatch\");\n")
+                }
+            }
+            .Union { layout, fields } => {
+                out.push_str("_Static_assert(sizeof(${r.c_type_spelling}) == ${layout.size}, \"union ${r.c_name}: size mismatch\");\n")
+                out.push_str("_Static_assert(_Alignof(${r.c_type_spelling}) == ${layout.align}, \"union ${r.c_name}: align mismatch\");\n")
+                for f in fields {
+                    out.push_str("_Static_assert(offsetof(${r.c_type_spelling}, ${f.c_name}) == ${f.offset_bytes}, \"union ${r.c_name}.${f.c_name}: offset mismatch\");\n")
+                }
+            }
+        }
+    }
+
+    out.push_str("\nint main(void) { return 0; }\n")
+    out.finish()
+}
+
+/// Emits Blood `test` assertions checking `std.mem.size_of` and `std.mem.align_of` on all
+/// generated `@repr(C)` and `@repr(transparent)` types against the C ABI layout.
+pub fn render_verify_blood(plan: PlannedUnit) -> str {
+    let out = std.text.Builder.with_capacity(2048)
+    out.push_str("/// Auto-generated Blood ABI layout verification tests.\n")
+    out.push_str("namespace ${plan.config.namespace_name}\n\n")
+    out.push_str("test \"generated ABI layouts match C\" {\n")
+
+    for e in plan.enums {
+        if e.layout is .Some(l) {
+            out.push_str("    assert std.mem.size_of<${e.blood_name}>() == ${l.size}\n")
+            out.push_str("    assert std.mem.align_of<${e.blood_name}>() == ${l.align}\n")
+        }
+    }
+
+    for r in plan.records {
+        match r.kind {
+            .OpaqueHandle => {
+                out.push_str("    assert std.mem.size_of<${r.blood_name}>() == 8\n")
+                out.push_str("    assert std.mem.align_of<${r.blood_name}>() == 8\n")
+            }
+            .OpaquePaddedStruct { layout, .. } => {
+                out.push_str("    assert std.mem.size_of<${r.blood_name}>() == ${layout.size}\n")
+                out.push_str("    assert std.mem.align_of<${r.blood_name}>() == ${layout.align}\n")
+            }
+            .Struct { layout, .. } | .Union { layout, .. } => {
+                out.push_str("    assert std.mem.size_of<${r.blood_name}>() == ${layout.size}\n")
+                out.push_str("    assert std.mem.align_of<${r.blood_name}>() == ${layout.align}\n")
+            }
+        }
+    }
+
+    out.push_str("}\n")
+    out.finish()
+}

@@ -1,0 +1,365 @@
+/// Flat arena container and invariant verifier for a translated C header unit.
+namespace bindgen.ir
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DiagnosticSeverity {
+    Info
+    Warning
+    Error
+}
+
+pub struct Diagnostic {
+    pub severity: DiagnosticSeverity
+    pub symbol: str
+    pub reason: UnsupportedReason
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum InvariantError {
+    TypeIdOutOfBounds { id: u64, limit: u64 }
+    DeclIdOutOfBounds { id: u64, limit: u64 }
+    FileIdOutOfBounds { id: u64, limit: u64 }
+    EmptyUsr { decl_index: u64 }
+    UsrMapMismatch { decl_index: u64 }
+    DuplicateTopDecl { decl_index: u64 }
+    InvalidLayoutAlign { index: u64, align: u64 }
+    FieldOffsetOutOfBounds { decl_index: u64, offset_bits: u64, size_bytes: u64 }
+    CyclicType { id: u64 }
+    CyclicRecord { decl_index: u64 }
+}
+
+pub struct TranslationUnit {
+    pub header_name: str
+    pub files: Vec<str>
+    pub file_to_id: Map<str, FileId>
+    pub types: Vec<TypeNode>
+    pub decls: Vec<Decl>
+    pub top_decls: Vec<DeclId>
+    pub top_decl_set: Set<u64>
+    pub usr_to_decl: Map<str, DeclId>
+    pub diagnostics: Vec<Diagnostic>
+}
+
+pub fn TranslationUnit.new(header_name: str) -> TranslationUnit {
+    let unit = TranslationUnit {
+        header_name: header_name.clone(),
+        files: [],
+        file_to_id: Map.new(),
+        types: [],
+        decls: [],
+        top_decls: [],
+        top_decl_set: Set.new(),
+        usr_to_decl: Map.new(),
+        diagnostics: [],
+    }
+    let _ = unit.intern_file("")
+    unit
+}
+
+/// Interns a source file path once per translation unit, returning its `FileId`.
+pub fn TranslationUnit.intern_file(mut u: TranslationUnit, path: str) -> FileId {
+    if u.file_to_id.lookup(path) is .Some(existing) {
+        return existing
+    }
+    let id = file_id_new(u.files.len())
+    u.files.push(path.clone())
+    u.file_to_id.insert(path.clone(), id)
+    id
+}
+
+pub fn TranslationUnit.file_path_view(u: TranslationUnit, id: FileId) -> Option<view str> {
+    u.files.get_view(id.index())
+}
+
+pub fn TranslationUnit.add_type(mut u: TranslationUnit, move node: TypeNode) -> TypeId {
+    let id = type_id_new(u.types.len())
+    u.types.push(move node)
+    id
+}
+
+/// Inserts a declaration or upgrades an existing forward declaration / poorer prototype
+/// matched by Clang USR, and promotes `is_top_level` when newly seen at top level.
+pub fn TranslationUnit.upsert_decl(
+    mut u: TranslationUnit,
+    move decl: Decl,
+    is_top_level: bool,
+) -> DeclId {
+    if decl.usr.len() > 0 {
+        if u.usr_to_decl.lookup(decl.usr) is .Some(existing_id) {
+            let idx = existing_id.index()
+            if should_upgrade_decl(u.decls[idx], decl) {
+                let merged_doc: Option<str> = match decl.doc {
+                    .Some(d) => .Some(d)
+                    .None => u.decls[idx].doc.clone()
+                }
+                let updated = Decl {
+                    name: decl.name,
+                    usr: decl.usr,
+                    origin: decl.origin,
+                    doc: merged_doc,
+                    kind: decl.kind,
+                }
+                u.decls[idx] = move updated
+            } else if decl.doc is .Some(new_doc) && u.decls[idx].doc is .None {
+                u.decls[idx].doc = .Some(new_doc)
+            }
+            if is_top_level && u.top_decl_set.insert(idx) {
+                u.top_decls.push(existing_id)
+            }
+            return existing_id
+        }
+    }
+    let id = decl_id_new(u.decls.len())
+    let usr = decl.usr.clone()
+    u.decls.push(move decl)
+    if usr.len() > 0 {
+        u.usr_to_decl.insert(move usr, id)
+    }
+    if is_top_level && u.top_decl_set.insert(id.index()) {
+        u.top_decls.push(id)
+    }
+    id
+}
+
+priv fn count_named_params(params: [ParamDecl]) -> u64 {
+    let n: u64 = 0
+    for p in params {
+        if p.name is .Some(_) {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn should_upgrade_decl(existing: Decl, candidate: Decl) -> bool {
+    match existing.kind {
+        .Record(prev) => {
+            if prev.is_definition { return false }
+            match candidate.kind {
+                .Record(next) => next.is_definition
+                .Enum(_) | .Typedef(_) | .Function(_) | .Constant(_) => false
+            }
+        }
+        .Enum(prev) => {
+            if prev.is_definition { return false }
+            match candidate.kind {
+                .Enum(next) => next.is_definition
+                .Record(_) | .Typedef(_) | .Function(_) | .Constant(_) => false
+            }
+        }
+        .Function(prev) => match candidate.kind {
+            .Function(next) => {
+                count_named_params(next.params.view_of()) > count_named_params(prev.params.view_of())
+            }
+            .Record(_) | .Enum(_) | .Typedef(_) | .Constant(_) => false
+        }
+        .Typedef(_) | .Constant(_) => false
+    }
+}
+
+pub fn TranslationUnit.add_diagnostic(mut u: TranslationUnit, move diag: Diagnostic) {
+    u.diagnostics.push(move diag)
+}
+
+/// Ensures an existing declaration is present in `top_decls`.
+pub fn TranslationUnit.promote_top_level(mut u: TranslationUnit, id: DeclId) {
+    let idx = id.index()
+    if idx < u.decls.len() && u.top_decl_set.insert(idx) {
+        u.top_decls.push(id)
+    }
+}
+
+pub fn TranslationUnit.get_type_view(u: TranslationUnit, id: TypeId) -> Option<view TypeNode> {
+    u.types.get_view(id.index())
+}
+
+pub fn TranslationUnit.get_decl_view(u: TranslationUnit, id: DeclId) -> Option<view Decl> {
+    u.decls.get_view(id.index())
+}
+
+priv fn check_type_id(id: TypeId, type_count: u64) fails { InvariantError } {
+    if id.index() >= type_count {
+        fail InvariantError.TypeIdOutOfBounds { id: id.index(), limit: type_count }
+    }
+}
+
+priv fn check_decl_id(id: DeclId, decl_count: u64) fails { InvariantError } {
+    if id.index() >= decl_count {
+        fail InvariantError.DeclIdOutOfBounds { id: id.index(), limit: decl_count }
+    }
+}
+
+priv fn check_file_id(id: FileId, file_count: u64) fails { InvariantError } {
+    if id.index() >= file_count {
+        fail InvariantError.FileIdOutOfBounds { id: id.index(), limit: file_count }
+    }
+}
+
+priv fn is_valid_blood_align(align: u64) -> bool {
+    align >= 1 && align <= 536_870_912 && (align & (align - 1)) == 0
+}
+
+priv fn check_layout(layout: Option<AbiLayout>, index: u64) fails { InvariantError } {
+    if layout is .Some(l) {
+        if !is_valid_blood_align(l.align) {
+            fail InvariantError.InvalidLayoutAlign { index, align: l.align }
+        }
+    }
+}
+
+/// Validates structural integrity of all arena IDs, layouts, USR map, top-level references, and
+/// absence of `TypedefRef` or by-value `RecordRef` cycles.
+pub fn TranslationUnit.validate(u: TranslationUnit) fails { InvariantError } {
+    let type_count = u.types.len()
+    let decl_count = u.decls.len()
+    let file_count = u.files.len()
+
+    for i in 0..type_count {
+        let t = u.types[i]
+        check_layout(t.layout, i)?
+        match t.kind {
+            .Scalar { .. } | .Unsupported { .. } => {}
+            .Pointer { pointee, .. } => check_type_id(pointee, type_count)?
+            .Array { elem, .. } => check_type_id(elem, type_count)?
+            .IncompleteArray { elem, .. } => check_type_id(elem, type_count)?
+            .TypedefRef { decl, underlying } => {
+                check_decl_id(decl, decl_count)?
+                check_type_id(underlying, type_count)?
+            }
+            .RecordRef { decl } => check_decl_id(decl, decl_count)?
+            .EnumRef { decl } => check_decl_id(decl, decl_count)?
+            .FunctionProto { proto } => {
+                check_type_id(proto.ret, type_count)?
+                for p in proto.params {
+                    check_type_id(p, type_count)?
+                }
+            }
+        }
+    }
+
+    for i in 0..decl_count {
+        let d = u.decls[i]
+        check_file_id(d.origin.file, file_count)?
+        if d.usr.len() == 0 {
+            fail InvariantError.EmptyUsr { decl_index: i }
+        }
+        match u.usr_to_decl.lookup(d.usr) {
+            .Some(mapped) => {
+                if mapped.index() != i {
+                    fail InvariantError.UsrMapMismatch { decl_index: i }
+                }
+            }
+            .None => fail InvariantError.UsrMapMismatch { decl_index: i }
+        }
+        match d.kind {
+            .Record(r) => {
+                check_layout(r.layout, i)?
+                for f in r.fields {
+                    check_type_id(f.ty, type_count)?
+                    if r.is_definition {
+                        if r.layout is .Some(l) {
+                            if f.offset_bits > l.size * 8 {
+                                fail InvariantError.FieldOffsetOutOfBounds {
+                                    decl_index: i,
+                                    offset_bits: f.offset_bits,
+                                    size_bytes: l.size,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Enum(e) => {
+                check_layout(e.layout, i)?
+                if e.underlying_ty is .Some(uty) {
+                    check_type_id(uty, type_count)?
+                }
+            }
+            .Typedef(td) => check_type_id(td.target_ty, type_count)?
+            .Function(f) => {
+                check_type_id(f.ret_ty, type_count)?
+                for p in f.params {
+                    check_type_id(p.ty, type_count)?
+                }
+            }
+            .Constant(_) => {}
+        }
+    }
+
+    // Check acyclicity of typedef chains and by-value record containment.
+    // state: 1 = visiting, 2 = verified acyclic.
+    let type_state = Map.new<u64, u8>()
+    for i in 0..type_count {
+        check_type_acyclic(u, i, mut type_state)?
+    }
+
+    let rec_state = Map.new<u64, u8>()
+    for i in 0..decl_count {
+        check_record_acyclic(u, i, mut rec_state)?
+    }
+
+    let seen_top = Set.new<u64>()
+    for top_id in u.top_decls {
+        check_decl_id(top_id, decl_count)?
+        if !seen_top.insert(top_id.index()) {
+            fail InvariantError.DuplicateTopDecl { decl_index: top_id.index() }
+        }
+    }
+}
+
+priv fn check_type_acyclic(u: TranslationUnit, ty_idx: u64, mut state: Map<u64, u8>) fails { InvariantError } {
+    if state.lookup(ty_idx) is .Some(st) {
+        if st == 2 { return }
+        fail InvariantError.CyclicType { id: ty_idx }
+    }
+    state.insert(ty_idx, 1)
+    let t = u.types[ty_idx]
+    match t.kind {
+        .TypedefRef { underlying, .. } => check_type_acyclic(u, underlying.index(), mut state)?
+        .Array { elem, .. } | .IncompleteArray { elem } => check_type_acyclic(u, elem.index(), mut state)?
+        .Scalar { .. } | .Pointer { .. } | .RecordRef { .. } | .EnumRef { .. }
+        | .FunctionProto { .. } | .Unsupported { .. } => {}
+    }
+    state.insert(ty_idx, 2)
+}
+
+priv fn check_by_value_ty_record_acyclic(
+    u: TranslationUnit,
+    ty_idx: u64,
+    mut rec_state: Map<u64, u8>,
+) fails { InvariantError } {
+    let cur = ty_idx
+    for _ in 0..u.types.len() {
+        let t = u.types[cur]
+        match t.kind {
+            .TypedefRef { underlying, .. } => cur = underlying.index()
+            .Array { elem, .. } => cur = elem.index()
+            .RecordRef { decl } => {
+                check_record_acyclic(u, decl.index(), mut rec_state)?
+                return
+            }
+            .Scalar { .. } | .Pointer { .. } | .IncompleteArray { .. }
+            | .EnumRef { .. } | .FunctionProto { .. } | .Unsupported { .. } => return
+        }
+    }
+}
+
+priv fn check_record_acyclic(
+    u: TranslationUnit,
+    decl_idx: u64,
+    mut state: Map<u64, u8>,
+) fails { InvariantError } {
+    if state.lookup(decl_idx) is .Some(st) {
+        if st == 2 { return }
+        fail InvariantError.CyclicRecord { decl_index: decl_idx }
+    }
+    state.insert(decl_idx, 1)
+    let d = u.decls[decl_idx]
+    if d.kind is .Record(r) {
+        for f in r.fields {
+            check_by_value_ty_record_acyclic(u, f.ty.index(), mut state)?
+        }
+    }
+    state.insert(decl_idx, 2)
+}

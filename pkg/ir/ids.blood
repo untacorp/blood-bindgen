@@ -1,0 +1,62 @@
+/// Typed ordinal IDs for flat arena nodes in `bindgen.ir`.
+namespace bindgen.ir
+
+/// Index into `TranslationUnit.types`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct TypeId {
+    priv raw: u32
+}
+
+/// Index into `TranslationUnit.decls`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct DeclId {
+    priv raw: u32
+}
+
+/// Index into `TranslationUnit.files`.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct FileId {
+    priv raw: u32
+}
+
+pub fn TypeId.index(id: TypeId) -> u64 {
+    id.raw.to_u64()
+}
+
+pub fn DeclId.index(id: DeclId) -> u64 {
+    id.raw.to_u64()
+}
+
+pub fn FileId.index(id: FileId) -> u64 {
+    id.raw.to_u64()
+}
+
+pub fn TypeId.raw_u32(id: TypeId) -> u32 {
+    id.raw
+}
+
+pub fn DeclId.raw_u32(id: DeclId) -> u32 {
+    id.raw
+}
+
+pub fn FileId.raw_u32(id: FileId) -> u32 {
+    id.raw
+}
+
+/// Package-internal constructor used by `TranslationUnit` when allocating a type slot.
+priv fn type_id_new(idx: u64) -> TypeId {
+    assert idx <= std.u32.MAX.to_u64()
+    TypeId { raw: idx.to_u32() }
+}
+
+/// Package-internal constructor used by `TranslationUnit` when allocating a decl slot.
+priv fn decl_id_new(idx: u64) -> DeclId {
+    assert idx <= std.u32.MAX.to_u64()
+    DeclId { raw: idx.to_u32() }
+}
+
+/// Package-internal constructor used by `TranslationUnit` when interning a source file path.
+priv fn file_id_new(idx: u64) -> FileId {
+    assert idx <= std.u32.MAX.to_u64()
+    FileId { raw: idx.to_u32() }
+}

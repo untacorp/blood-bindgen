@@ -1,0 +1,13 @@
+/// `blood-bindgen`: CLI for generating ABI-verified Blood FFI bindings from C headers.
+Package {
+    name: "blood-bindgen"
+    version: "0.1.0"
+    src: "."
+    entry: "bindgen.cli.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "bindgen.ir" }
+        Dep { name: "bindgen.codegen" }
+        Dep { name: "bindgen.clang", allow_ffi: true }
+    ]
+}

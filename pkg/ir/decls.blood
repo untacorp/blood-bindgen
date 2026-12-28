@@ -1,0 +1,88 @@
+/// C declarations in `bindgen.ir` (structs, unions, enums, typedefs, functions, constants).
+namespace bindgen.ir
+
+@derive(Copy, Eq, Show)
+pub struct SourceOrigin {
+    pub file: FileId
+    pub line: u32
+    pub col: u32
+    pub is_main_file: bool
+    pub is_system_header: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RecordKind {
+    Struct
+    Union
+}
+
+pub struct RecordField {
+    pub name: Option<str>
+    pub ty: TypeId
+    pub offset_bits: u64
+    pub bitfield_width: Option<u32>
+    pub is_anonymous: bool
+}
+
+pub struct RecordDecl {
+    pub kind: RecordKind
+    pub is_definition: bool
+    pub is_packed: bool
+    pub layout: Option<AbiLayout>
+    pub fields: Vec<RecordField>
+}
+
+pub struct EnumConstant {
+    pub name: str
+    pub signed_val: i64
+    pub unsigned_val: u64
+    pub is_unsigned: bool
+}
+
+pub struct EnumDecl {
+    pub is_definition: bool
+    pub underlying_ty: Option<TypeId>
+    pub layout: Option<AbiLayout>
+    pub constants: Vec<EnumConstant>
+}
+
+@derive(Copy, Eq, Show)
+pub struct TypedefDecl {
+    pub target_ty: TypeId
+}
+
+pub struct ParamDecl {
+    pub name: Option<str>
+    pub ty: TypeId
+}
+
+pub struct FunctionDecl {
+    pub c_symbol: str
+    pub ret_ty: TypeId
+    pub params: Vec<ParamDecl>
+    pub is_variadic: bool
+    pub conv: CallingConv
+}
+
+pub enum ConstantValue {
+    Signed(i64)
+    Unsigned(u64)
+    Float(str)
+    Str(str)
+}
+
+pub enum DeclKind {
+    Record(RecordDecl)
+    Enum(EnumDecl)
+    Typedef(TypedefDecl)
+    Function(FunctionDecl)
+    Constant(ConstantValue)
+}
+
+pub struct Decl {
+    pub name: Option<str>
+    pub usr: str
+    pub origin: SourceOrigin
+    pub doc: Option<str>
+    pub kind: DeclKind
+}

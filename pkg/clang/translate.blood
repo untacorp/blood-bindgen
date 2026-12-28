@@ -1,0 +1,949 @@
+/// Translates a `libclang` `TranslationUnit` into a validated `bindgen.ir.TranslationUnit`.
+namespace bindgen.clang
+
+// Subset of `enum CXCursorKind` from `clang-c/Index.h`.
+priv const CX_CURSOR_STRUCT_DECL: i32 = 2
+priv const CX_CURSOR_UNION_DECL: i32 = 3
+priv const CX_CURSOR_ENUM_DECL: i32 = 5
+priv const CX_CURSOR_FIELD_DECL: i32 = 6
+priv const CX_CURSOR_ENUM_CONSTANT_DECL: i32 = 7
+priv const CX_CURSOR_FUNCTION_DECL: i32 = 8
+priv const CX_CURSOR_TYPEDEF_DECL: i32 = 20
+priv const CX_CURSOR_PACKED_ATTR: i32 = 408
+priv const CX_CURSOR_MACRO_DEFINITION: i32 = 501
+
+// Subset of `enum CX_StorageClass` from `clang-c/Index.h`.
+priv const CX_SC_EXTERN: i32 = 2
+priv const CX_SC_STATIC: i32 = 3
+
+// Subset of `enum CXTypeKind` from `clang-c/Index.h`.
+priv const CX_TYPE_VOID: i32 = 2
+priv const CX_TYPE_BOOL: i32 = 3
+priv const CX_TYPE_CHAR_U: i32 = 4
+priv const CX_TYPE_UCHAR: i32 = 5
+priv const CX_TYPE_USHORT: i32 = 8
+priv const CX_TYPE_UINT: i32 = 9
+priv const CX_TYPE_ULONG: i32 = 10
+priv const CX_TYPE_ULONGLONG: i32 = 11
+priv const CX_TYPE_UINT128: i32 = 12
+priv const CX_TYPE_CHAR_S: i32 = 13
+priv const CX_TYPE_SCHAR: i32 = 14
+priv const CX_TYPE_SHORT: i32 = 16
+priv const CX_TYPE_INT: i32 = 17
+priv const CX_TYPE_LONG: i32 = 18
+priv const CX_TYPE_LONGLONG: i32 = 19
+priv const CX_TYPE_INT128: i32 = 20
+priv const CX_TYPE_FLOAT: i32 = 21
+priv const CX_TYPE_DOUBLE: i32 = 22
+priv const CX_TYPE_LONGDOUBLE: i32 = 23
+priv const CX_TYPE_COMPLEX: i32 = 100
+priv const CX_TYPE_POINTER: i32 = 101
+priv const CX_TYPE_RECORD: i32 = 105
+priv const CX_TYPE_ENUM: i32 = 106
+priv const CX_TYPE_TYPEDEF: i32 = 107
+priv const CX_TYPE_FUNCTION_NO_PROTO: i32 = 110
+priv const CX_TYPE_FUNCTION_PROTO: i32 = 111
+priv const CX_TYPE_CONSTANT_ARRAY: i32 = 112
+priv const CX_TYPE_VECTOR: i32 = 113
+priv const CX_TYPE_INCOMPLETE_ARRAY: i32 = 114
+priv const CX_TYPE_ELABORATED: i32 = 119
+priv const CX_TYPE_ATTRIBUTED: i32 = 163
+priv const CX_TYPE_EXT_VECTOR: i32 = 176
+
+@derive(Copy, Eq, Hash)
+priv struct CxTypeKey {
+    kind: i32
+    data0: u64
+    data1: u64
+}
+
+priv struct TranslateCtx {
+    tu_raw: CxTranslationUnit
+    unit: bindgen.ir.TranslationUnit
+    visiting: Set<str>
+    type_cache: Map<CxTypeKey, bindgen.ir.TypeId>
+    allow_file_prefixes: Vec<str>
+    include_system_headers: bool
+    file_allowed_cache: Map<u64, bool>
+}
+
+/// Parses `header_path` with `libclang` and builds a validated `bindgen.ir.TranslationUnit`.
+pub fn translate_header(
+    header_path: str,
+    options: ParseOptions,
+) -> bindgen.ir.TranslationUnit needs { Libclang, std.mem.Arena } fails { Error, bindgen.ir.InvariantError } {
+    let idx = Index.open()?
+    defer idx.close()
+
+    let tu = TranslationUnit.open(idx, header_path, options)?
+    defer tu.close()
+
+    let ctx = TranslateCtx {
+        tu_raw: tu_raw_handle(tu),
+        unit: bindgen.ir.TranslationUnit.new(header_path),
+        visiting: Set.new(),
+        type_cache: Map.new(),
+        allow_file_prefixes: options.allow_file_prefixes.clone(),
+        include_system_headers: options.include_system_headers,
+        file_allowed_cache: Map.new(),
+    }
+
+    let root = tu.root_cursor()
+    let children = CursorList.collect_children(root)?
+    defer children.close()
+
+    for i in 0..children.len() {
+        let child = children.get(i)
+        let origin = cursor_origin(child, mut ctx)
+        if !is_origin_allowed(origin, mut ctx) {
+            continue
+        }
+        let _ = translate_top_decl(child, true, mut ctx)?
+    }
+
+    ctx.unit.validate()?
+    ctx.unit
+}
+
+priv fn non_empty_opt(s: str) -> Option<str> {
+    if s.len() == 0 { .None } else { .Some(s.clone()) }
+}
+
+priv fn is_file_path_allowed(path: str, prefixes: [str]) -> bool {
+    for p in prefixes {
+        if p.len() > 0 && path.starts_with(p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_origin_allowed(origin: bindgen.ir.SourceOrigin, mut ctx: TranslateCtx) -> bool {
+    let fid = origin.file.index()
+    if fid == 0 {
+        // FileId 0 is `""` (compiler-builtin implicit declarations).
+        return false
+    }
+    if !origin.is_system_header || ctx.include_system_headers {
+        return true
+    }
+    if ctx.allow_file_prefixes.len() == 0 {
+        return false
+    }
+    if ctx.file_allowed_cache.lookup(fid) is .Some(cached) {
+        return cached
+    }
+    let allowed = match ctx.unit.file_path_view(origin.file) {
+        .Some(path) => is_file_path_allowed(path, ctx.allow_file_prefixes.view_of())
+        .None => false
+    }
+    ctx.file_allowed_cache.insert(fid, allowed)
+    allowed
+}
+
+priv fn cursor_origin(c: CxCursor, mut ctx: TranslateCtx) -> bindgen.ir.SourceOrigin needs { Libclang } {
+    let loc = Libclang.get_cursor_location(c)
+    let is_main = Libclang.location_is_from_main_file(loc) != 0
+    let is_sys = Libclang.location_is_in_system_header(loc) != 0
+    let file_opt: Option<CxFile> = .None
+    let line: u32 = 0
+    let col: u32 = 0
+    let offset: u32 = 0
+    Libclang.get_spelling_location(loc, mut file_opt, mut line, mut col, mut offset)
+    let file_name = match file_opt {
+        .Some(f) => cx_string_to_str(Libclang.get_file_name(f))
+        .None => ""
+    }
+    let file_id = ctx.unit.intern_file(file_name)
+    bindgen.ir.SourceOrigin {
+        file: file_id,
+        line,
+        col,
+        is_main_file: is_main,
+        is_system_header: is_sys,
+    }
+}
+
+priv fn cursor_usr_or_fallback(
+    c: CxCursor,
+    origin: bindgen.ir.SourceOrigin,
+    spelling: str,
+) -> str needs { Libclang } {
+    let usr = cx_string_to_str(Libclang.get_cursor_usr(c))
+    if usr.len() > 0 {
+        return usr
+    }
+    "anon:${origin.file.index()}:${origin.line}:${origin.col}:${spelling}"
+}
+
+priv fn type_layout(t: CxType) -> Option<bindgen.ir.AbiLayout> needs { Libclang } {
+    let sz = Libclang.type_get_size_of(t)
+    let al = Libclang.type_get_align_of(t)
+    if sz < 0 || al <= 0 {
+        return .None
+    }
+    .Some(bindgen.ir.AbiLayout { size: sz.to_u64(), align: al.to_u64() })
+}
+
+priv fn translate_calling_conv(raw: i32) -> bindgen.ir.CallingConv {
+    if raw == 0 || raw == 1 || raw == 11 {
+        // CXCallingConv_Default = 0, CXCallingConv_C = 1, CXCallingConv_X86_64SysV = 11
+        return .C
+    }
+    if raw == 2 {
+        return .Stdcall
+    }
+    if raw == 3 {
+        return .Fastcall
+    }
+    .Unsupported
+}
+
+priv fn unwrap_sugar_type(t: CxType) -> CxType needs { Libclang } {
+    loop (cur: CxType = t, steps: u64 = 0) {
+        if steps > 16 {
+            return cur
+        }
+        if cur.kind == CX_TYPE_ELABORATED {
+            continue(Libclang.get_named_type(cur), steps + 1)
+        }
+        if cur.kind == CX_TYPE_ATTRIBUTED {
+            continue(Libclang.get_modified_type(cur), steps + 1)
+        }
+        return cur
+    }
+}
+
+priv fn is_va_list_name(name: str) -> bool {
+    name == "va_list" || name == "__builtin_va_list" || name == "__gnuc_va_list"
+}
+
+priv fn is_builtin_internal_record(name: str, origin: bindgen.ir.SourceOrigin) -> bool {
+    origin.file.index() == 0 && (name == "__va_list_tag" || name == "__NSConstantString_tag")
+}
+
+priv fn stdint_scalar_for_typedef(name: str) -> Option<bindgen.ir.ScalarKind> {
+    match name {
+        "int8_t" => .Some(.I8)
+        "uint8_t" => .Some(.U8)
+        "int16_t" => .Some(.I16)
+        "uint16_t" => .Some(.U16)
+        "int32_t" => .Some(.I32)
+        "uint32_t" => .Some(.U32)
+        "int64_t" => .Some(.I64)
+        "uint64_t" => .Some(.U64)
+        "size_t" => .Some(.SizeT)
+        "ssize_t" => .Some(.SSizeT)
+        "intptr_t" => .Some(.SSizeT)
+        "uintptr_t" => .Some(.SizeT)
+        "ptrdiff_t" => .Some(.SSizeT)
+        _ => .None
+    }
+}
+
+priv fn scalar_from_cx_type_kind(kind: i32) -> Option<bindgen.ir.ScalarKind> {
+    if kind == CX_TYPE_VOID { return .Some(.Void) }
+    if kind == CX_TYPE_BOOL { return .Some(.Bool) }
+    if kind == CX_TYPE_CHAR_U || kind == CX_TYPE_UCHAR { return .Some(.CharU) }
+    if kind == CX_TYPE_CHAR_S || kind == CX_TYPE_SCHAR { return .Some(.CharS) }
+    if kind == CX_TYPE_SHORT { return .Some(.I16) }
+    if kind == CX_TYPE_USHORT { return .Some(.U16) }
+    if kind == CX_TYPE_INT { return .Some(.CInt) }
+    if kind == CX_TYPE_UINT { return .Some(.CUInt) }
+    if kind == CX_TYPE_LONG { return .Some(.CLong) }
+    if kind == CX_TYPE_ULONG { return .Some(.CULong) }
+    if kind == CX_TYPE_LONGLONG { return .Some(.CLongLong) }
+    if kind == CX_TYPE_ULONGLONG { return .Some(.CULongLong) }
+    if kind == CX_TYPE_FLOAT { return .Some(.F32) }
+    if kind == CX_TYPE_DOUBLE { return .Some(.F64) }
+    if kind == CX_TYPE_LONGDOUBLE { return .Some(.LongDouble) }
+    if kind == CX_TYPE_INT128 { return .Some(.I128) }
+    if kind == CX_TYPE_UINT128 { return .Some(.U128) }
+    .None
+}
+
+priv fn read_type_qualifiers(t: CxType) -> bindgen.ir.Qualifiers needs { Libclang } {
+    bindgen.ir.Qualifiers {
+        is_const: Libclang.is_const_qualified(t) != 0,
+        is_volatile: Libclang.is_volatile_qualified(t) != 0,
+        is_restrict: Libclang.is_restrict_qualified(t) != 0,
+    }
+}
+
+priv fn add_unsupported_type(
+    mut ctx: TranslateCtx,
+    spelling: str,
+    layout: Option<bindgen.ir.AbiLayout>,
+    reason: bindgen.ir.UnsupportedReason,
+) -> bindgen.ir.TypeId {
+    ctx.unit.add_type(bindgen.ir.TypeNode {
+        kind: .Unsupported { spelling: spelling.clone(), reason },
+        layout,
+        c_spelling: spelling.clone(),
+    })
+}
+
+priv fn cache_and_return(mut ctx: TranslateCtx, key: CxTypeKey, id: bindgen.ir.TypeId) -> bindgen.ir.TypeId {
+    ctx.type_cache.insert(key, id)
+    id
+}
+
+priv fn translate_type(
+    raw_t: CxType,
+    mut ctx: TranslateCtx,
+    depth: u64,
+) -> bindgen.ir.TypeId needs { Libclang } fails { Error } {
+    let t = unwrap_sugar_type(raw_t)
+    let key = CxTypeKey { kind: t.kind, data0: t.data0, data1: t.data1 }
+    if ctx.type_cache.lookup(key) is .Some(cached_id) {
+        return cached_id
+    }
+
+    let spelling = cx_string_to_str(Libclang.get_type_spelling(t))
+    let layout = type_layout(t)
+
+    if depth > 24 {
+        return add_unsupported_type(mut ctx, spelling, layout, .UnresolvedType)
+    }
+
+    if scalar_from_cx_type_kind(t.kind) is .Some(sk) {
+        let id = ctx.unit.add_type(bindgen.ir.TypeNode {
+            kind: .Scalar { kind: sk },
+            layout,
+            c_spelling: spelling,
+        })
+        return cache_and_return(mut ctx, key, id)
+    }
+
+    if t.kind == CX_TYPE_TYPEDEF {
+        let td_name = cx_string_to_str(Libclang.get_typedef_name(t))
+        if is_va_list_name(td_name) {
+            let id = add_unsupported_type(mut ctx, spelling, layout, .VariadicFunction)
+            return cache_and_return(mut ctx, key, id)
+        }
+        if stdint_scalar_for_typedef(td_name) is .Some(sk) {
+            let id = ctx.unit.add_type(bindgen.ir.TypeNode {
+                kind: .Scalar { kind: sk },
+                layout,
+                c_spelling: spelling,
+            })
+            return cache_and_return(mut ctx, key, id)
+        }
+        let decl_cursor = Libclang.get_type_declaration(t)
+        let decl_origin = cursor_origin(decl_cursor, mut ctx)
+        let is_top = is_origin_allowed(decl_origin, mut ctx)
+        if translate_top_decl(decl_cursor, is_top, mut ctx)? is .Some(decl_id) {
+            let underlying_cx = Libclang.get_typedef_underlying_type(decl_cursor)
+            let underlying = translate_type(underlying_cx, mut ctx, depth + 1)?
+            let id = ctx.unit.add_type(bindgen.ir.TypeNode {
+                kind: .TypedefRef { decl: decl_id, underlying },
+                layout,
+                c_spelling: spelling,
+            })
+            return cache_and_return(mut ctx, key, id)
+        }
+        return add_unsupported_type(mut ctx, spelling, layout, .UnresolvedType)
+    }
+
+    if t.kind == CX_TYPE_POINTER {
+        let pointee_cx = Libclang.get_pointee_type(t)
+        let qual = read_type_qualifiers(pointee_cx)
+        let pointee = translate_type(pointee_cx, mut ctx, depth + 1)?
+        let id = ctx.unit.add_type(bindgen.ir.TypeNode {
+            kind: .Pointer { pointee, pointee_qual: qual },
+            layout,
+            c_spelling: spelling,
+        })
+        return cache_and_return(mut ctx, key, id)
+    }
+
+    if t.kind == CX_TYPE_RECORD {
+        let decl_cursor = Libclang.get_type_declaration(t)
+        let decl_origin = cursor_origin(decl_cursor, mut ctx)
+        let decl_name = cx_string_to_str(Libclang.get_cursor_spelling(decl_cursor))
+        if is_builtin_internal_record(decl_name, decl_origin) {
+            let id = add_unsupported_type(mut ctx, spelling, layout, .VariadicFunction)
+            return cache_and_return(mut ctx, key, id)
+        }
+        let is_top = is_origin_allowed(decl_origin, mut ctx)
+        if translate_top_decl(decl_cursor, is_top, mut ctx)? is .Some(decl_id) {
+            let id = ctx.unit.add_type(bindgen.ir.TypeNode {
+                kind: .RecordRef { decl: decl_id },
+                layout,
+                c_spelling: spelling,
+            })
+            return cache_and_return(mut ctx, key, id)
+        }
+        return add_unsupported_type(mut ctx, spelling, layout, .UnresolvedType)
+    }
+
+    if t.kind == CX_TYPE_ENUM {
+        let decl_cursor = Libclang.get_type_declaration(t)
+        let decl_origin = cursor_origin(decl_cursor, mut ctx)
+        let is_top = is_origin_allowed(decl_origin, mut ctx)
+        if translate_top_decl(decl_cursor, is_top, mut ctx)? is .Some(decl_id) {
+            let id = ctx.unit.add_type(bindgen.ir.TypeNode {
+                kind: .EnumRef { decl: decl_id },
+                layout,
+                c_spelling: spelling,
+            })
+            return cache_and_return(mut ctx, key, id)
+        }
+        return add_unsupported_type(mut ctx, spelling, layout, .UnresolvedType)
+    }
+
+    if t.kind == CX_TYPE_CONSTANT_ARRAY {
+        let elem_cx = Libclang.get_array_element_type(t)
+        let elem_qual = read_type_qualifiers(elem_cx)
+        let elem = translate_type(elem_cx, mut ctx, depth + 1)?
+        let arr_sz = Libclang.get_array_size(t)
+        let len: u64 = if arr_sz < 0 { 0 } else { arr_sz.to_u64() }
+        let id = ctx.unit.add_type(bindgen.ir.TypeNode {
+            kind: .Array { elem, len, elem_qual },
+            layout,
+            c_spelling: spelling,
+        })
+        return cache_and_return(mut ctx, key, id)
+    }
+
+    if t.kind == CX_TYPE_INCOMPLETE_ARRAY {
+        let elem_cx = Libclang.get_array_element_type(t)
+        let elem_qual = read_type_qualifiers(elem_cx)
+        let elem = translate_type(elem_cx, mut ctx, depth + 1)?
+        let id = ctx.unit.add_type(bindgen.ir.TypeNode {
+            kind: .IncompleteArray { elem, elem_qual },
+            layout,
+            c_spelling: spelling,
+        })
+        return cache_and_return(mut ctx, key, id)
+    }
+
+    if t.kind == CX_TYPE_FUNCTION_NO_PROTO {
+        // C `ret (*fn)()` has unspecified parameters and cannot safely be assumed to take zero args.
+        let id = add_unsupported_type(mut ctx, spelling, layout, .NonStandardCallingConv)
+        return cache_and_return(mut ctx, key, id)
+    }
+
+    if t.kind == CX_TYPE_FUNCTION_PROTO {
+        let ret = translate_type(Libclang.get_result_type(t), mut ctx, depth + 1)?
+        let params: Vec<bindgen.ir.TypeId> = []
+        let nargs = Libclang.get_num_arg_types(t)
+        if nargs > 0 {
+            for i in 0..nargs.to_u64() {
+                let arg_ty = Libclang.get_arg_type(t, i.to_u32())
+                params.push(translate_type(arg_ty, mut ctx, depth + 1)?)
+            }
+        }
+        let is_var = Libclang.is_function_variadic(t) != 0
+        let conv = translate_calling_conv(Libclang.get_calling_conv(t))
+        let id = ctx.unit.add_type(bindgen.ir.TypeNode {
+            kind: .FunctionProto {
+                proto: bindgen.ir.FunctionProto { ret, params, is_variadic: is_var, conv },
+            },
+            layout,
+            c_spelling: spelling,
+        })
+        return cache_and_return(mut ctx, key, id)
+    }
+
+    let reason = if t.kind == CX_TYPE_VECTOR || t.kind == CX_TYPE_EXT_VECTOR {
+        bindgen.ir.UnsupportedReason.VectorType
+    } else if t.kind == CX_TYPE_COMPLEX {
+        bindgen.ir.UnsupportedReason.ComplexType
+    } else {
+        bindgen.ir.UnsupportedReason.UnresolvedType
+    }
+    let id = add_unsupported_type(mut ctx, spelling, layout, reason)
+    cache_and_return(mut ctx, key, id)
+}
+
+priv fn translate_top_decl(
+    c: CxCursor,
+    is_top_level: bool,
+    mut ctx: TranslateCtx,
+) -> Option<bindgen.ir.DeclId> needs { Libclang } fails { Error } {
+    if c.kind == CX_CURSOR_STRUCT_DECL || c.kind == CX_CURSOR_UNION_DECL {
+        return .Some(translate_record_decl(c, is_top_level, mut ctx)?)
+    }
+    if c.kind == CX_CURSOR_ENUM_DECL {
+        return .Some(translate_enum_decl(c, is_top_level, mut ctx)?)
+    }
+    if c.kind == CX_CURSOR_TYPEDEF_DECL {
+        return .Some(translate_typedef_decl(c, is_top_level, mut ctx)?)
+    }
+    if c.kind == CX_CURSOR_FUNCTION_DECL {
+        return translate_function_decl(c, is_top_level, mut ctx)?
+    }
+    if c.kind == CX_CURSOR_MACRO_DEFINITION {
+        return translate_macro_definition(c, is_top_level, mut ctx)
+    }
+    .None
+}
+
+priv fn translate_record_decl(
+    c: CxCursor,
+    is_top_level: bool,
+    mut ctx: TranslateCtx,
+) -> bindgen.ir.DeclId needs { Libclang } fails { Error } {
+    let raw_spelling = cx_string_to_str(Libclang.get_cursor_spelling(c))
+    let is_anon = Libclang.cursor_is_anonymous(c) != 0 || Libclang.cursor_is_anonymous_record(c) != 0 || raw_spelling.len() == 0
+    let name_opt: Option<str> = if is_anon { .None } else { .Some(raw_spelling.clone()) }
+    let origin = cursor_origin(c, mut ctx)
+    let usr = cursor_usr_or_fallback(c, origin, raw_spelling)
+    let is_def = Libclang.cursor_is_definition(c) != 0
+    let rkind = if c.kind == CX_CURSOR_UNION_DECL {
+        bindgen.ir.RecordKind.Union
+    } else {
+        bindgen.ir.RecordKind.Struct
+    }
+
+    if ctx.unit.usr_to_decl.lookup(usr) is .Some(existing) {
+        if !is_def || ctx.visiting.contains(usr) {
+            if is_top_level {
+                ctx.unit.promote_top_level(existing)
+            }
+            return existing
+        }
+        if ctx.unit.decls[existing.index()].kind is .Record(prev) {
+            if prev.is_definition {
+                if is_top_level {
+                    ctx.unit.promote_top_level(existing)
+                }
+                return existing
+            }
+        }
+    }
+
+    // Register forward/placeholder shell first so self-referential fields (`struct Node *next`)
+    // resolve immediately to `DeclId` without infinite recursion.
+    let doc = non_empty_opt(cx_string_to_str(Libclang.get_cursor_brief_comment(c)))
+    let shell = bindgen.ir.Decl {
+        name: name_opt.clone(),
+        usr: usr.clone(),
+        origin,
+        doc: doc.clone(),
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: rkind,
+            is_definition: false,
+            is_packed: false,
+            layout: .None,
+            fields: [],
+        }),
+    }
+    let decl_id = ctx.unit.upsert_decl(move shell, is_top_level)
+    if !is_def {
+        return decl_id
+    }
+
+    ctx.visiting.insert(usr.clone())
+    let layout = type_layout(Libclang.get_cursor_type(c))
+    let fields: Vec<bindgen.ir.RecordField> = []
+    let is_packed = false
+
+    let children = CursorList.collect_children(c)?
+    defer children.close()
+    for i in 0..children.len() {
+        let ch = children.get(i)
+        if ch.kind == CX_CURSOR_PACKED_ATTR {
+            is_packed = true
+            continue
+        }
+        if ch.kind == CX_CURSOR_FIELD_DECL {
+            let f_name_raw = cx_string_to_str(Libclang.get_cursor_spelling(ch))
+            let f_anon = Libclang.cursor_is_anonymous(ch) != 0 || f_name_raw.len() == 0
+            let f_ty = translate_type(Libclang.get_cursor_type(ch), mut ctx, 0)?
+            let off_bits_raw = Libclang.cursor_get_offset_of_field(ch)
+            let off_bits: u64 = if off_bits_raw < 0 { 0 } else { off_bits_raw.to_u64() }
+            let bf_width: Option<u32> = if Libclang.cursor_is_bitfield(ch) != 0 {
+                let w = Libclang.get_field_bit_width(ch)
+                if w >= 0 { .Some(w.to_u32()) } else { .Some(0) }
+            } else {
+                .None
+            }
+            fields.push(bindgen.ir.RecordField {
+                name: if f_anon { .None } else { .Some(f_name_raw) },
+                ty: f_ty,
+                offset_bits: off_bits,
+                bitfield_width: bf_width,
+                is_anonymous: f_anon,
+            })
+        }
+    }
+    let _ = ctx.visiting.remove(usr)
+
+    let full = bindgen.ir.Decl {
+        name: name_opt,
+        usr,
+        origin,
+        doc,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: rkind,
+            is_definition: true,
+            is_packed,
+            layout,
+            fields,
+        }),
+    }
+    let _ = ctx.unit.upsert_decl(move full, is_top_level)
+    decl_id
+}
+
+priv fn is_cx_unsigned_type(t: CxType) -> bool needs { Libclang } {
+    let u = unwrap_sugar_type(t)
+    u.kind == CX_TYPE_CHAR_U
+        || u.kind == CX_TYPE_UCHAR
+        || u.kind == CX_TYPE_USHORT
+        || u.kind == CX_TYPE_UINT
+        || u.kind == CX_TYPE_ULONG
+        || u.kind == CX_TYPE_ULONGLONG
+        || u.kind == CX_TYPE_BOOL
+}
+
+priv fn translate_enum_decl(
+    c: CxCursor,
+    is_top_level: bool,
+    mut ctx: TranslateCtx,
+) -> bindgen.ir.DeclId needs { Libclang } fails { Error } {
+    let raw_spelling = cx_string_to_str(Libclang.get_cursor_spelling(c))
+    let is_anon = Libclang.cursor_is_anonymous(c) != 0 || raw_spelling.len() == 0
+    let name_opt: Option<str> = if is_anon { .None } else { .Some(raw_spelling.clone()) }
+    let origin = cursor_origin(c, mut ctx)
+    let usr = cursor_usr_or_fallback(c, origin, raw_spelling)
+    let is_def = Libclang.cursor_is_definition(c) != 0
+
+    if ctx.unit.usr_to_decl.lookup(usr) is .Some(existing) {
+        let can_skip = if !is_def {
+            true
+        } else {
+            match ctx.unit.decls[existing.index()].kind {
+                .Enum(prev) => prev.is_definition
+                .Record(_) | .Typedef(_) | .Function(_) | .Constant(_) => false
+            }
+        }
+        if can_skip {
+            if is_top_level {
+                ctx.unit.promote_top_level(existing)
+            }
+            return existing
+        }
+    }
+
+    let doc = non_empty_opt(cx_string_to_str(Libclang.get_cursor_brief_comment(c)))
+    let layout = type_layout(Libclang.get_cursor_type(c))
+    let underlying_cx = Libclang.get_enum_integer_type(c)
+    let is_unsigned = is_cx_unsigned_type(underlying_cx)
+    let underlying_ty: Option<bindgen.ir.TypeId> = if underlying_cx.kind == 0 {
+        .None
+    } else {
+        .Some(translate_type(underlying_cx, mut ctx, 0)?)
+    }
+
+    let constants: Vec<bindgen.ir.EnumConstant> = []
+    if is_def {
+        let children = CursorList.collect_children(c)?
+        defer children.close()
+        for i in 0..children.len() {
+            let ch = children.get(i)
+            if ch.kind == CX_CURSOR_ENUM_CONSTANT_DECL {
+                let cname = cx_string_to_str(Libclang.get_cursor_spelling(ch))
+                let sval = Libclang.get_enum_constant_val(ch)
+                let uval = Libclang.get_enum_constant_uval(ch)
+                constants.push(bindgen.ir.EnumConstant {
+                    name: cname,
+                    signed_val: sval,
+                    unsigned_val: uval,
+                    is_unsigned,
+                })
+            }
+        }
+    }
+
+    let decl = bindgen.ir.Decl {
+        name: name_opt,
+        usr,
+        origin,
+        doc,
+        kind: .Enum(bindgen.ir.EnumDecl {
+            is_definition: is_def,
+            underlying_ty,
+            layout,
+            constants,
+        }),
+    }
+    ctx.unit.upsert_decl(move decl, is_top_level)
+}
+
+priv fn translate_typedef_decl(
+    c: CxCursor,
+    is_top_level: bool,
+    mut ctx: TranslateCtx,
+) -> bindgen.ir.DeclId needs { Libclang } fails { Error } {
+    let raw_spelling = cx_string_to_str(Libclang.get_cursor_spelling(c))
+    let origin = cursor_origin(c, mut ctx)
+    let usr = cursor_usr_or_fallback(c, origin, raw_spelling)
+
+    if ctx.unit.usr_to_decl.lookup(usr) is .Some(existing) {
+        if is_top_level {
+            ctx.unit.promote_top_level(existing)
+        }
+        return existing
+    }
+
+    let doc = non_empty_opt(cx_string_to_str(Libclang.get_cursor_brief_comment(c)))
+    let target_ty = translate_type(Libclang.get_typedef_underlying_type(c), mut ctx, 0)?
+    let decl = bindgen.ir.Decl {
+        name: non_empty_opt(raw_spelling),
+        usr,
+        origin,
+        doc,
+        kind: .Typedef(bindgen.ir.TypedefDecl { target_ty }),
+    }
+    ctx.unit.upsert_decl(move decl, is_top_level)
+}
+
+priv fn translate_function_decl(
+    c: CxCursor,
+    is_top_level: bool,
+    mut ctx: TranslateCtx,
+) -> Option<bindgen.ir.DeclId> needs { Libclang } fails { Error } {
+    let storage = Libclang.cursor_get_storage_class(c)
+    // Skip internal-linkage (`static` / `static inline`) and C99 unexported `inline` functions.
+    if storage == CX_SC_STATIC {
+        return .None
+    }
+    if Libclang.cursor_is_function_inlined(c) != 0 && storage != CX_SC_EXTERN {
+        return .None
+    }
+
+    let sym = cx_string_to_str(Libclang.get_cursor_spelling(c))
+    let origin = cursor_origin(c, mut ctx)
+    let usr = cursor_usr_or_fallback(c, origin, sym)
+    let doc = non_empty_opt(cx_string_to_str(Libclang.get_cursor_brief_comment(c)))
+
+    let fn_ty = unwrap_sugar_type(Libclang.get_cursor_type(c))
+    if fn_ty.kind == CX_TYPE_FUNCTION_NO_PROTO {
+        ctx.unit.add_diagnostic(bindgen.ir.Diagnostic {
+            severity: .Warning,
+            symbol: sym,
+            reason: .NonStandardCallingConv,
+            message: "unprototyped C function declaration (`fn()`) has unspecified arguments",
+        })
+        return .None
+    }
+
+    let ret_ty = translate_type(Libclang.get_cursor_result_type(c), mut ctx, 0)?
+    let is_var = fn_ty.kind == CX_TYPE_FUNCTION_PROTO && Libclang.is_function_variadic(fn_ty) != 0
+    let conv = translate_calling_conv(Libclang.get_calling_conv(fn_ty))
+
+    let params: Vec<bindgen.ir.ParamDecl> = []
+    let nargs = Libclang.cursor_get_num_args(c)
+    if nargs > 0 {
+        for i in 0..nargs.to_u64() {
+            let arg_c = Libclang.cursor_get_arg(c, i.to_u32())
+            let pname = non_empty_opt(cx_string_to_str(Libclang.get_cursor_spelling(arg_c)))
+            let pty = translate_type(Libclang.get_cursor_type(arg_c), mut ctx, 0)?
+            params.push(bindgen.ir.ParamDecl { name: pname, ty: pty })
+        }
+    }
+
+    let decl = bindgen.ir.Decl {
+        name: non_empty_opt(sym),
+        usr,
+        origin,
+        doc,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: sym,
+            ret_ty,
+            params,
+            is_variadic: is_var,
+            conv,
+        }),
+    }
+    .Some(ctx.unit.upsert_decl(move decl, is_top_level))
+}
+
+priv fn translate_macro_definition(
+    c: CxCursor,
+    is_top_level: bool,
+    mut ctx: TranslateCtx,
+) -> Option<bindgen.ir.DeclId> needs { Libclang } {
+    let tok = Libclang.macro_literal(ctx.tu_raw, c)
+    if tok.has_literal == 0 {
+        return .None
+    }
+    let lit = cx_string_to_str(tok.spelling)
+    let name = cx_string_to_str(Libclang.get_cursor_spelling(c))
+    if name.len() == 0 || lit.len() == 0 {
+        return .None
+    }
+    let is_neg = tok.is_negative != 0
+    let val = parse_c_literal(lit, is_neg) ?? return .None
+    let origin = cursor_origin(c, mut ctx)
+    let usr = cursor_usr_or_fallback(c, origin, name)
+    let decl = bindgen.ir.Decl {
+        name: .Some(name),
+        usr,
+        origin,
+        doc: .None,
+        kind: .Constant(val),
+    }
+    .Some(ctx.unit.upsert_decl(move decl, is_top_level))
+}
+
+/// Parses a single C numeric or plain string literal token into a `ConstantValue`.
+priv fn parse_c_literal(raw: str, is_neg: bool) -> Option<bindgen.ir.ConstantValue> {
+    if raw.len() == 0 {
+        return .None
+    }
+    if !is_neg && raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"' {
+        let inner = raw[1..raw.len() - 1]
+        if unescape_c_string_literal(inner) is .Some(decoded) {
+            return .Some(.Str(decoded))
+        }
+        return .None
+    }
+
+    // Reject float/char literals here unless clearly plain decimal float.
+    if raw.byte(0) == '\'' {
+        return .None
+    }
+
+    // Strip C integer suffixes (`u`, `U`, `l`, `L`).
+    let end = raw.len()
+    let has_u = false
+    while end > 0 {
+        let b = raw.byte(end - 1)
+        if b == 'u' || b == 'U' {
+            has_u = true
+            end -= 1
+        } else if b == 'l' || b == 'L' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if end == 0 {
+        return .None
+    }
+    let core = raw[0..end]
+
+    if is_plain_decimal_float(core) && !has_u && end == raw.len() {
+        let signed_float = if is_neg { "-${core}" } else { core.clone() }
+        return .Some(.Float(signed_float))
+    }
+
+    let uval = parse_c_uint(core) ?? return .None
+    if is_neg {
+        if has_u {
+            return .None
+        }
+        let max_neg: u64 = 9_223_372_036_854_775_808
+        if uval > max_neg {
+            return .None
+        }
+        if uval == max_neg {
+            return .Some(.Signed(-9_223_372_036_854_775_807 - 1))
+        }
+        return .Some(.Signed(0 - uval.to_i64()))
+    }
+    if has_u || uval > std.i64.MAX.to_u64() {
+        return .Some(.Unsigned(uval))
+    }
+    .Some(.Signed(uval.to_i64()))
+}
+
+priv fn is_plain_decimal_float(s: str) -> bool {
+    let saw_dot = false
+    let saw_digit = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            saw_digit = true
+        } else if b == '.' && !saw_dot {
+            saw_dot = true
+        } else {
+            return false
+        }
+    }
+    saw_dot && saw_digit
+}
+
+priv fn parse_c_uint(core: str) -> Option<u64> {
+    if core.len() == 0 {
+        return .None
+    }
+    let base: u64 = 10
+    let start: u64 = 0
+    if core.len() >= 2 && core.byte(0) == '0' {
+        let b1 = core.byte(1)
+        if b1 == 'x' || b1 == 'X' {
+            base = 16
+            start = 2
+        } else if b1 == 'b' || b1 == 'B' {
+            base = 2
+            start = 2
+        } else {
+            base = 8
+            start = 1
+        }
+    }
+    if start >= core.len() {
+        return if core == "0" { .Some(0u64) } else { .None }
+    }
+    let acc: u64 = 0
+    for i in start..core.len() {
+        let b = core.byte(i)
+        if b == '\'' {
+            // C23 digit separator `'`.
+            continue
+        }
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if base == 16 && b >= 'a' && b <= 'f' {
+            10 + (b - 'a').to_u64()
+        } else if base == 16 && b >= 'A' && b <= 'F' {
+            10 + (b - 'A').to_u64()
+        } else {
+            return .None
+        }
+        if d >= base {
+            return .None
+        }
+        if acc > (std.u64.MAX - d) / base {
+            return .None
+        }
+        acc = acc * base + d
+    }
+    .Some(acc)
+}
+
+priv fn unescape_c_string_literal(inner: str) -> Option<str> {
+    let out = std.text.Builder.with_capacity(inner.len())
+    let prev_slash = false
+    for c in inner.chars() {
+        if prev_slash {
+            prev_slash = false
+            if c == 'n' {
+                out.push_byte('\n')
+            } else if c == 'r' {
+                out.push_byte('\r')
+            } else if c == 't' {
+                out.push_byte('\t')
+            } else if c == '\\' {
+                out.push_byte('\\')
+            } else if c == '"' {
+                out.push_byte('"')
+            } else {
+                return .None
+            }
+        } else if c == '\\' {
+            prev_slash = true
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    if prev_slash {
+        return .None
+    }
+    .Some(out.finish())
+}

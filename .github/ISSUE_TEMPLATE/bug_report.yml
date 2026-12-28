@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a parsing, codegen, ABI layout, or CLI issue in blood-bindgen
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug or incorrect generated Blood binding clearly.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal C header reproducer
+      description: Paste the smallest `.h` snippet that reproduces the issue.
+      render: c
+    validations:
+      required: true
+
+  - type: input
+    id: command
+    attributes:
+      label: Command & CLI flags
+      placeholder: blood-bindgen repro.h --std gnu11 --verify -o bindings.blood
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Diagnostics / error output
+      description: Paste full stderr output from `blood-bindgen`, `clang`, or `blood check`.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: |
+        - `blood --version`:
+        - LLVM / libclang version:
+        - OS / Arch (e.g., Ubuntu 24.04 x86_64):
+    validations:
+      required: true

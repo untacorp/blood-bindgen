@@ -1,0 +1,188 @@
+namespace bindgen.cli
+
+test "end-to-end: generates Blood FFI, verifies C11 layout with clang, and executes real C ABI in Blood" {
+    provide {
+        bindgen.clang.Libclang,
+        std.mem.Arena,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+    } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_e2e")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let out_pkg = std.path.join(dir.path(), "gen_pkg")
+        std.sys.Fs.make_dir_all(out_pkg)?
+
+        let header_path = std.path.join(out_pkg, "demo.h")
+        let c_impl_path = std.path.join(out_pkg, "demo.c")
+        let header_src = "#include <stdint.h>\n#include <stddef.h>\n\nstruct DemoEngine;\n\ntypedef struct {\n    uint8_t tag;\n    int64_t value;\n    const char *label;\n} DemoPoint;\n\ntypedef enum {\n    DEMO_OK = 0,\n    DEMO_ALIAS = 0,\n    DEMO_ERR = -2\n} DemoStatus;\n\nunion DemoBits {\n    uint32_t as_u32;\n    float as_f32;\n};\n\nstruct DemoEngine *demo_new(int32_t seed);\nvoid demo_free(struct DemoEngine *eng);\nDemoStatus demo_eval(struct DemoEngine *eng, DemoPoint pt, int32_t (*cb)(int32_t, void *), void *ctx);\nint64_t demo_sum_union(union DemoBits bits);\n"
+        let c_impl_src = "#include \"demo.h\"\n#include <stdlib.h>\n\nstruct DemoEngine { int32_t seed; };\n\nstruct DemoEngine *demo_new(int32_t seed) {\n    struct DemoEngine *e = (struct DemoEngine *)malloc(sizeof(struct DemoEngine));\n    if (e) e->seed = seed;\n    return e;\n}\n\nvoid demo_free(struct DemoEngine *eng) { free(eng); }\n\nDemoStatus demo_eval(struct DemoEngine *eng, DemoPoint pt, int32_t (*cb)(int32_t, void *), void *ctx) {\n    if (!eng || !cb) return DEMO_ERR;\n    int32_t r = cb((int32_t)(eng->seed + pt.value + pt.tag), ctx);\n    return r > 0 ? DEMO_OK : DEMO_ERR;\n}\n\nint64_t demo_sum_union(union DemoBits bits) {\n    return (int64_t)bits.as_u32;\n}\n"
+
+        std.sys.write_text(header_path, header_src)?
+        std.sys.write_text(c_impl_path, c_impl_src)?
+
+        let bindings_path = std.path.join(out_pkg, "bindings.blood")
+        let verify_blood_path = std.path.join(out_pkg, "verify_tests.blood")
+        let verify_c_path = std.path.join(dir.path(), "verify_layout.c")
+        let manifest_path = std.path.join(dir.path(), "ffi_snippet.txt")
+
+        let args = Args {
+            header: header_path,
+            output: .Some(bindings_path.clone()),
+            manifest: .Some(manifest_path.clone()),
+            verify_c: .Some(verify_c_path),
+            verify_blood: .Some(verify_blood_path),
+            verify: true,
+            namespace_name: "demo_gen",
+            service_name: "DemoApi",
+            strip_prefix: .Some("demo_"),
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            allow_prefix: [],
+            target: .None,
+            symbol_glob: [],
+            no_macros: false,
+            opaque_unsupported: false,
+            include_system: false,
+            strict: true,
+            quiet: true,
+        }
+        let code = run_with_args(args)
+        assert code == 0u8
+
+        // Write a real package.blood and integration test calling the generated bindings + C impl!
+        let sym_snippet = std.sys.Fs.read_text(manifest_path)?
+        assert sym_snippet.contains("\"demo_new\"")
+        assert sym_snippet.contains("\"demo_eval\"")
+        assert sym_snippet.contains("\"demo_sum_union\"")
+        let pkg_manifest = "Package {\n    name: \"demo_gen\"\n    src: \".\"\n    caps: []\n    ${sym_snippet}\n}\n"
+        // Inject c_sources inside the Ffi block cleanly by rebuilding manifest with Link:
+        let full_manifest = "Package {\n    name: \"demo_gen\"\n    src: \".\"\n    caps: []\n    ffi: Ffi {\n        symbols: [\"demo_*\"]\n        common: Link { c_sources: [\"demo.c\"] }\n    }\n}\n"
+        let _ = pkg_manifest
+        std.sys.write_text(std.path.join(out_pkg, "package.blood"), full_manifest)?
+
+        let full_usage_test = "namespace demo_gen\n\npriv fn my_cb(x: i32, _ctx: Option<std.ffi.MutPtr<()>>) -> i32 {\n    x + 1\n}\n\ntest \"generated C bindings link and run against real C implementation\" {\n    provide { DemoApi } {\n        let eng = match DemoApi.new(10) {\n            .Some(e) => e\n            .None => {\n                assert false\n                return\n            }\n        }\n        defer DemoApi.free(.Some(eng))\n\n        let u = DemoBits { as_u32: 42 }\n        assert DemoApi.sum_union(move u) == 42\n\n        let pt_pos = DemoPoint {\n            tag: 2,\n            value: 30,\n            label: std.ffi.Ptr.null<i8>(),\n        }\n        assert DemoApi.eval(.Some(eng), move pt_pos, my_cb, .None) == DEMO_OK\n\n        let pt_neg = DemoPoint {\n            tag: 0,\n            value: -20,\n            label: std.ffi.Ptr.null<i8>(),\n        }\n        assert DemoApi.eval(.Some(eng), move pt_neg, my_cb, .None) == DEMO_ERR\n        assert DEMO_OK == DEMO_ALIAS\n    }\n}\n"
+        std.sys.write_text(std.path.join(out_pkg, "usage_tests.blood"), full_usage_test)?
+
+        let check_cmd = std.sys.command("blood")
+        check_cmd.cwd = out_pkg.clone()
+        check_cmd.args = ["check"]
+        let check_out = try {
+            std.sys.Process.run(check_cmd)?
+        } catch {
+            std.sys.Nonzero { output } => {
+                let gen_src = std.sys.Fs.read_text(bindings_path)?
+                std.sys.Stdio.eprintln("=== GENERATED ===\n${gen_src}\n=== CHECK STDERR ===\n${output.stderr}\n${output.stdout}")
+                assert false
+                return
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("io err check_cmd ${path}: ${kind}")
+                assert false
+                return
+            }
+        }
+        assert check_out.status is .Code(0)
+
+        let test_cmd = std.sys.command("blood")
+        test_cmd.cwd = out_pkg
+        test_cmd.args = ["test", "--show-output"]
+        let test_out = try {
+            std.sys.Process.run(test_cmd)?
+        } catch {
+            std.sys.Nonzero { output } => {
+                let gen_src = std.sys.Fs.read_text(bindings_path)?
+                std.sys.Stdio.eprintln("=== GENERATED ===\n${gen_src}\n=== TEST STDERR ===\n${output.stderr}\n${output.stdout}")
+                assert false
+                return
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("io err test_cmd ${path}: ${kind}")
+                assert false
+                return
+            }
+        }
+        assert test_out.status is .Code(0)
+    }
+}
+
+test "cli forwards -std=gnu11, --isystem, and --clang-arg consistently to libclang and --verify" {
+    let args_default = build_clang_args(
+        "gnu11",
+        ["/inc/a"],
+        ["/sys/b"],
+        ["FOO=1"],
+        .Some("x86_64-unknown-linux-gnu"),
+        ["-pthread"],
+    )
+    assert args_default == [
+        "-std=gnu11",
+        "--target=x86_64-unknown-linux-gnu",
+        "-I/inc/a",
+        "-isystem",
+        "/sys/b",
+        "-DFOO=1",
+        "-pthread",
+    ]
+
+    let args_override = build_clang_args("gnu11", [], [], [], .None, ["-std=c11"])
+    assert args_override == ["-std=c11"]
+
+    provide {
+        bindgen.clang.Libclang,
+        std.mem.Arena,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+    } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_gnu_verify")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let sys_inc = std.path.join(dir.path(), "sysinc")
+        std.sys.Fs.make_dir_all(sys_inc)?
+        let sub_hdr = std.path.join(sys_inc, "ext_defs.h")
+        std.sys.write_text(sub_hdr, "struct ExtSysObj { int hidden; };\n")?
+
+        let main_hdr = std.path.join(dir.path(), "posix_box.h")
+        let out_blood = std.path.join(dir.path(), "bindings.blood")
+        std.sys.write_text(
+            main_hdr,
+            "#include <pthread.h>\n#include <ext_defs.h>\ntypedef struct {\n    pthread_rwlock_t lock;\n    struct ExtSysObj *ext;\n} PosixBox;\nint posix_box_init(PosixBox *b, int pair[2]);\n",
+        )?
+
+        let code = run_with_args(Args {
+            header: main_hdr,
+            output: .Some(out_blood.clone()),
+            manifest: .None,
+            verify_c: .None,
+            verify_blood: .None,
+            verify: true,
+            namespace_name: "posix_box",
+            service_name: "PosixApi",
+            strip_prefix: .None,
+            include_dir: [],
+            isystem: [sys_inc],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            allow_prefix: [],
+            target: .None,
+            symbol_glob: [],
+            no_macros: false,
+            opaque_unsupported: true,
+            include_system: false,
+            strict: true,
+            quiet: true,
+        })
+        assert code == 0u8
+        let emitted = std.sys.Fs.read_text(out_blood)?
+        assert !emitted.contains("AnonRecord")
+        assert emitted.contains("fn posix_box_init(b: Option<std.ffi.MutPtr<PosixBox>>, pair: Option<std.ffi.MutPtr<i32>>) -> i32")
+    }
+}

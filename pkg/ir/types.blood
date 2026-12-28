@@ -1,0 +1,95 @@
+/// C ABI type definitions, qualifiers, calling conventions, and layout metadata.
+namespace bindgen.ir
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ScalarKind {
+    Void
+    Bool
+    CharS
+    CharU
+    I8
+    I16
+    I32
+    I64
+    I128
+    U8
+    U16
+    U32
+    U64
+    U128
+    F32
+    F64
+    LongDouble
+    CInt
+    CUInt
+    CLong
+    CULong
+    CLongLong
+    CULongLong
+    SizeT
+    SSizeT
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CallingConv {
+    C
+    Stdcall
+    Fastcall
+    Unsupported
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Qualifiers {
+    pub is_const: bool = false
+    pub is_volatile: bool = false
+    pub is_restrict: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct AbiLayout {
+    pub size: u64
+    pub align: u64
+}
+
+/// Explicit categories for C constructs that cannot be mapped safely without loss.
+@derive(Copy, Eq, Hash, Show)
+pub enum UnsupportedReason {
+    Bitfield
+    FlexibleArray
+    LongDouble
+    Int128
+    VariadicFunction
+    FunctionPointerVariadic
+    NonStandardCallingConv
+    PackedLayoutMismatch
+    AnonymousCompositeField
+    VectorType
+    ComplexType
+    UnresolvedType
+    UnknownCursor
+}
+
+pub struct FunctionProto {
+    pub ret: TypeId
+    pub params: Vec<TypeId>
+    pub is_variadic: bool
+    pub conv: CallingConv
+}
+
+pub enum TypeKind {
+    Scalar { kind: ScalarKind }
+    Pointer { pointee: TypeId, pointee_qual: Qualifiers }
+    Array { elem: TypeId, len: u64, elem_qual: Qualifiers }
+    IncompleteArray { elem: TypeId, elem_qual: Qualifiers }
+    TypedefRef { decl: DeclId, underlying: TypeId }
+    RecordRef { decl: DeclId }
+    EnumRef { decl: DeclId }
+    FunctionProto { proto: FunctionProto }
+    Unsupported { spelling: str, reason: UnsupportedReason }
+}
+
+pub struct TypeNode {
+    pub kind: TypeKind
+    pub layout: Option<AbiLayout>
+    pub c_spelling: str
+}

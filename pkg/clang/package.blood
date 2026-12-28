@@ -1,0 +1,17 @@
+/// `bindgen.clang`: isolated `libclang` C-API FFI boundary and AST-to-IR translator.
+Package {
+    name: "bindgen.clang"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Env, .Fs]
+    deps: [Dep { name: "bindgen.ir" }]
+    ffi: Ffi {
+        symbols: ["clang_*", "blood_clang_*"]
+        linux: Link {
+            c_sources: ["shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-I/usr/lib/llvm-22/include"]
+            libs: ["clang-22"]
+        }
+    }
+}

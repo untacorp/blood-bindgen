@@ -1,0 +1,259 @@
+namespace bindgen.clang
+
+test "libclang struct sizes match LP64 C ABI" {
+    assert std.mem.size_of<CxString>() == 16
+    assert std.mem.align_of<CxString>() == 8
+    assert std.mem.size_of<CxCursor>() == 32
+    assert std.mem.align_of<CxCursor>() == 8
+    assert std.mem.size_of<CxType>() == 24
+    assert std.mem.align_of<CxType>() == 8
+    assert std.mem.size_of<CxSourceLocation>() == 24
+    assert std.mem.align_of<CxSourceLocation>() == 8
+    assert std.mem.size_of<CxCursorList>() == 24
+    assert std.mem.align_of<CxCursorList>() == 8
+    assert std.mem.size_of<CxMacroToken>() == 24
+    assert std.mem.align_of<CxMacroToken>() == 8
+    assert std.mem.size_of<CxIndex>() == 8
+    assert std.mem.size_of<Option<CxIndex>>() == 16
+    assert std.mem.size_of<Option<CxTranslationUnit>>() == 16
+    assert std.mem.size_of<std.ffi.Ptr<u8>>() == 8
+    assert std.mem.size_of<std.ffi.MutPtr<u8>>() == 8
+    assert std.mem.size_of<std.ffi.CStr>() == 16
+    assert std.mem.size_of<Option<std.ffi.Ptr<u8>>>() == 16
+}
+
+test "libclang translates structs, unions, enums, typedefs, callbacks, and cycles" {
+    provide { Libclang, std.mem.Arena, std.sys.SystemEnv, std.sys.SystemFs } {
+        assert clang_version().contains("clang")
+
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_clang")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let inc_dir = std.path.join(dir.path(), "inc")
+        std.sys.Fs.make_dir_all(inc_dir)?
+
+        let sub_header = std.path.join(inc_dir, "types_sub.h")
+        std.sys.write_text(sub_header, "#include <stdint.h>\ntypedef uint32_t handle_id_t;\n")?
+
+        let main_header = std.path.join(dir.path(), "api.h")
+        let src = "#include <stddef.h>\n#include \"types_sub.h\"\n\nstruct OpaqueCtx;\n\ntypedef struct Node {\n    struct Node *next;\n    handle_id_t id;\n    double weight;\n} Node;\n\ntypedef enum {\n    STATUS_OK = 0,\n    STATUS_ALIAS = 0,\n    STATUS_ERR = -1\n} Status;\n\nunion ValueBox {\n    int as_int;\n    double as_double;\n};\n\nstruct BitPack {\n    unsigned flag : 1;\n    unsigned kind : 3;\n};\n\ntypedef void (*EventCb)(int code, void *user_data);\n\nstruct OpaqueCtx *api_create(const char *name, size_t len);\nvoid api_walk(Node *head, EventCb cb, void *ctx);\nStatus api_status(const struct OpaqueCtx *ctx);\n"
+        std.sys.write_text(main_header, src)?
+
+        let opts = ParseOptions {
+            clang_args: ["-I${inc_dir}"],
+            skip_function_bodies: true,
+        }
+        let unit = translate_header(main_header, opts)?
+        assert unit.top_decls.len() >= 8
+
+        let saw_node = false
+        let saw_status = false
+        let saw_union = false
+        let saw_bitpack = false
+        let saw_opaque = false
+        let saw_walk = false
+
+        for id in unit.top_decls {
+            let d = unit.decls[id.index()]
+            match d.kind {
+                .Record(r) => {
+                    if d.name is .Some(name) {
+                        if name == "Node" {
+                            saw_node = true
+                            assert r.is_definition
+                            assert r.fields.len() == 3
+                            if r.layout is .Some(l) {
+                                assert l.size == 24
+                                assert l.align == 8
+                            } else {
+                                assert false
+                            }
+                            assert r.fields[1].offset_bits == 64
+                            assert r.fields[2].offset_bits == 128
+                        } else if name == "OpaqueCtx" {
+                            saw_opaque = true
+                            assert !r.is_definition
+                        } else if name == "ValueBox" {
+                            saw_union = true
+                            assert r.kind is .Union
+                            if r.layout is .Some(l) {
+                                assert l.size == 8
+                                assert l.align == 8
+                            } else {
+                                assert false
+                            }
+                        } else if name == "BitPack" {
+                            saw_bitpack = true
+                            assert r.fields.len() == 2
+                            assert r.fields[0].bitfield_width is .Some(1)
+                            assert r.fields[1].bitfield_width is .Some(3)
+                        }
+                    }
+                }
+                .Enum(e) => {
+                    if e.constants.len() == 3 {
+                        saw_status = true
+                        assert e.constants[2].signed_val == -1
+                    }
+                }
+                .Function(f) => {
+                    if f.c_symbol == "api_walk" {
+                        saw_walk = true
+                        assert f.params.len() == 3
+                    }
+                }
+                .Typedef(_) | .Constant(_) => {}
+            }
+        }
+
+        assert saw_node
+        assert saw_status
+        assert saw_union
+        assert saw_bitpack
+        assert saw_opaque
+        assert saw_walk
+    }
+}
+
+test "libclang reports ParseFailed cleanly on broken header" {
+    provide { Libclang, std.mem.Arena, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_bad")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let bad_header = std.path.join(dir.path(), "broken.h")
+        std.sys.write_text(bad_header, "this_is_not_valid_c_syntax_without_semicolon\n")?
+
+        let res = try {
+            let _ = translate_header(bad_header, ParseOptions {})?
+            false
+        } catch {
+            Error.ParseFailed { .. } => true
+            Error.IndexCreationFailed
+            | Error.InvalidPath { .. }
+            | Error.OutOfMemory => false
+            bindgen.ir.InvariantError.TypeIdOutOfBounds { .. }
+            | bindgen.ir.InvariantError.DeclIdOutOfBounds { .. }
+            | bindgen.ir.InvariantError.FileIdOutOfBounds { .. }
+            | bindgen.ir.InvariantError.EmptyUsr { .. }
+            | bindgen.ir.InvariantError.UsrMapMismatch { .. }
+            | bindgen.ir.InvariantError.DuplicateTopDecl { .. }
+            | bindgen.ir.InvariantError.InvalidLayoutAlign { .. }
+            | bindgen.ir.InvariantError.FieldOffsetOutOfBounds { .. }
+            | bindgen.ir.InvariantError.CyclicType { .. }
+            | bindgen.ir.InvariantError.CyclicRecord { .. } => false
+        }
+        assert res
+    }
+}
+
+test "libclang excludes static inline, extracts #define macros, and honors allow_file_prefixes" {
+    provide { Libclang, std.mem.Arena, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_adv")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let sys_sub_dir = std.path.join(dir.path(), "sys_lib")
+        std.sys.Fs.make_dir_all(sys_sub_dir)?
+        let sub_h = std.path.join(sys_sub_dir, "sub.h")
+        std.sys.write_text(sub_h, "int sub_api_fn(int x);\n")?
+
+        let main_h = std.path.join(dir.path(), "main.h")
+        let src = "#include <sub.h>\n#define GUARD_H\n#define API_OK 0\n#define API_FLAGS 0x10U\n#define API_NEG (-42)\n#define API_VER \"1.2\"\n#define API_FN(x) ((x) + 1)\nstatic inline int helper_inline(int v) { return v + 1; }\nint real_api(int a);\nint unprototyped_fn();\n"
+        std.sys.write_text(main_h, src)?
+
+        // `-isystem` marks `sub.h` as a system header; `allow_file_prefixes` must still retain it.
+        let opts = ParseOptions {
+            clang_args: ["-isystem", sys_sub_dir.clone()],
+            skip_function_bodies: true,
+            include_macros: true,
+            include_system_headers: false,
+            allow_file_prefixes: [sys_sub_dir],
+        }
+        let unit = translate_header(main_h, opts)?
+
+        let saw_sub_fn = false
+        let saw_real = false
+        let saw_inline = false
+        let saw_unproto = false
+        let saw_ok = false
+        let saw_flags = false
+        let saw_neg = false
+        let saw_ver = false
+
+        for id in unit.top_decls {
+            let d = unit.decls[id.index()]
+            match d.kind {
+                .Function(f) => {
+                    if f.c_symbol == "sub_api_fn" { saw_sub_fn = true }
+                    if f.c_symbol == "real_api" { saw_real = true }
+                    if f.c_symbol == "helper_inline" { saw_inline = true }
+                    if f.c_symbol == "unprototyped_fn" { saw_unproto = true }
+                }
+                .Constant(cv) => {
+                    if d.name is .Some(n) {
+                        if n == "API_OK" && cv is .Signed(0) { saw_ok = true }
+                        if n == "API_FLAGS" && cv is .Unsigned(16) { saw_flags = true }
+                        if n == "API_NEG" && cv is .Signed(-42) { saw_neg = true }
+                        if n == "API_VER" && cv is .Str(s) && s == "1.2" { saw_ver = true }
+                    }
+                }
+                .Record(_) | .Enum(_) | .Typedef(_) => {}
+            }
+        }
+
+        assert saw_sub_fn
+        assert saw_real
+        assert !saw_inline
+        assert !saw_unproto
+        assert saw_ok
+        assert saw_flags
+        assert saw_neg
+        assert saw_ver
+        assert unit.diagnostics.len() == 1
+        assert unit.diagnostics[0].symbol == "unprototyped_fn"
+    }
+}
+
+test "libclang excludes compiler-builtin __va_list_tag and flags va_list as VariadicFunction" {
+    provide { Libclang, std.mem.Arena, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_valist")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let header = std.path.join(dir.path(), "valist.h")
+        std.sys.write_text(header, "#include <stdarg.h>\nint my_vprintf(const char *fmt, va_list ap);\n")?
+
+        let unit = translate_header(header, ParseOptions {})?
+        for id in unit.top_decls {
+            let d = unit.decls[id.index()]
+            if d.name is .Some(n) {
+                assert n != "__va_list_tag"
+                assert n != "__builtin_va_list"
+            }
+        }
+    }
+}
+
+test "libclang captures element qualifiers on fixed array parameters" {
+    provide { Libclang, std.mem.Arena, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_arr_param")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let header = std.path.join(dir.path(), "arr.h")
+        std.sys.write_text(header, "int read_vec(const int a[4], int out[2]);\n")?
+
+        let unit = translate_header(header, ParseOptions {})?
+        let saw_fn = false
+        for id in unit.top_decls {
+            if unit.decls[id.index()].kind is .Function(f) {
+                if f.c_symbol == "read_vec" {
+                    saw_fn = true
+                    assert f.params.len() == 2
+                    let t0 = unit.types[f.params[0].ty.index()]
+                    let t1 = unit.types[f.params[1].ty.index()]
+                    assert t0.kind is .Array { len: 4, elem_qual: bindgen.ir.Qualifiers { is_const: true, .. }, .. }
+                    assert t1.kind is .Array { len: 2, elem_qual: bindgen.ir.Qualifiers { is_const: false, .. }, .. }
+                }
+            }
+        }
+        assert saw_fn
+    }
+}

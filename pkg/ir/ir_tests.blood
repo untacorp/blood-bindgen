@@ -1,0 +1,191 @@
+namespace bindgen.ir
+
+priv fn test_origin(mut unit: TranslationUnit) -> SourceOrigin {
+    let f = unit.intern_file("test.h")
+    SourceOrigin {
+        file: f,
+        line: 1,
+        col: 1,
+        is_main_file: true,
+        is_system_header: false,
+    }
+}
+
+test "forward declaration upgrades cleanly to definition by USR" {
+    let unit = TranslationUnit.new("test.h")
+    let origin = test_origin(mut unit)
+    let i32_ty = unit.add_type(TypeNode {
+        kind: .Scalar { kind: .I32 },
+        layout: .Some(AbiLayout { size: 4, align: 4 }),
+        c_spelling: "int",
+    })
+
+    let fwd = Decl {
+        name: .Some("Node"),
+        usr: "c:@S@Node",
+        origin,
+        doc: .None,
+        kind: .Record(RecordDecl {
+            kind: .Struct,
+            is_definition: false,
+            is_packed: false,
+            layout: .None,
+            fields: [],
+        }),
+    }
+    let id1 = unit.upsert_decl(move fwd, true)
+
+    let defn = Decl {
+        name: .Some("Node"),
+        usr: "c:@S@Node",
+        origin,
+        doc: .Some("A linked node."),
+        kind: .Record(RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(AbiLayout { size: 4, align: 4 }),
+            fields: [RecordField {
+                name: .Some("value"),
+                ty: i32_ty,
+                offset_bits: 0,
+                bitfield_width: .None,
+                is_anonymous: false,
+            }],
+        }),
+    }
+    let id2 = unit.upsert_decl(move defn, true)
+
+    assert id1 == id2
+    assert unit.decls.len() == 1
+    assert unit.top_decls.len() == 1
+    unit.validate()?
+
+    if unit.get_decl_view(id1) is .Some(d) {
+        assert d.doc is .Some(_)
+        match d.kind {
+            .Record(r) => {
+                assert r.is_definition
+                assert r.fields.len() == 1
+            }
+            .Enum(_) | .Typedef(_) | .Function(_) | .Constant(_) => assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "upsert_decl promotes non-top-level decl to top_decls when revisited at top level" {
+    let unit = TranslationUnit.new("test.h")
+    let origin = test_origin(mut unit)
+    let id1 = unit.upsert_decl(Decl {
+        name: .Some("LaterTop"),
+        usr: "c:@S@LaterTop",
+        origin,
+        doc: .None,
+        kind: .Record(RecordDecl {
+            kind: .Struct,
+            is_definition: false,
+            is_packed: false,
+            layout: .None,
+            fields: [],
+        }),
+    }, false)
+    assert unit.top_decls.len() == 0
+
+    let id2 = unit.upsert_decl(Decl {
+        name: .Some("LaterTop"),
+        usr: "c:@S@LaterTop",
+        origin,
+        doc: .None,
+        kind: .Record(RecordDecl {
+            kind: .Struct,
+            is_definition: false,
+            is_packed: false,
+            layout: .None,
+            fields: [],
+        }),
+    }, true)
+    assert id1 == id2
+    assert unit.top_decls.len() == 1
+    unit.validate()?
+}
+
+test "validate catches out of bounds TypeId" {
+    let unit = TranslationUnit.new("bad.h")
+    let bad_ptr = unit.add_type(TypeNode {
+        kind: .Pointer { pointee: TypeId { raw: 999 }, pointee_qual: Qualifiers {} },
+        layout: .Some(AbiLayout { size: 8, align: 8 }),
+        c_spelling: "void *",
+    })
+    let _ = bad_ptr
+
+    let failed = (try unit.validate()) is .Err(InvariantError.TypeIdOutOfBounds { .. })
+    assert failed
+}
+
+test "validate catches zero and non-power-of-two alignment in layout" {
+    let unit = TranslationUnit.new("bad_align.h")
+    let origin = test_origin(mut unit)
+    let _ = unit.upsert_decl(Decl {
+        name: .Some("Broken"),
+        usr: "c:@S@Broken",
+        origin,
+        doc: .None,
+        kind: .Record(RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(AbiLayout { size: 4, align: 3 }),
+            fields: [],
+        }),
+    }, true)
+
+    let failed = (try unit.validate()) is .Err(InvariantError.InvalidLayoutAlign { .. })
+    assert failed
+}
+
+test "validate catches cyclic by-value record containment" {
+    let unit = TranslationUnit.new("cycle.h")
+    let origin = test_origin(mut unit)
+    let id = unit.upsert_decl(Decl {
+        name: .Some("SelfCycle"),
+        usr: "c:@S@SelfCycle",
+        origin,
+        doc: .None,
+        kind: .Record(RecordDecl {
+            kind: .Struct,
+            is_definition: false,
+            is_packed: false,
+            layout: .None,
+            fields: [],
+        }),
+    }, true)
+    let self_ty = unit.add_type(TypeNode {
+        kind: .RecordRef { decl: id },
+        layout: .Some(AbiLayout { size: 4, align: 4 }),
+        c_spelling: "struct SelfCycle",
+    })
+    let _ = unit.upsert_decl(Decl {
+        name: .Some("SelfCycle"),
+        usr: "c:@S@SelfCycle",
+        origin,
+        doc: .None,
+        kind: .Record(RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(AbiLayout { size: 4, align: 4 }),
+            fields: [RecordField {
+                name: .Some("self_val"),
+                ty: self_ty,
+                offset_bits: 0,
+                bitfield_width: .None,
+                is_anonymous: false,
+            }],
+        }),
+    }, true)
+
+    let failed = (try unit.validate()) is .Err(InvariantError.CyclicRecord { .. })
+    assert failed
+}
