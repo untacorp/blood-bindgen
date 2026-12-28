@@ -5,6 +5,8 @@ All notable changes to `blood-bindgen` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Explicit `--slice <FN.PARAM>` opt-in (wildcard `<function_glob>.<param_glob>`) mapping C pointer/array buffer parameters to safe `@ptr Option<[T]>` (for `const` pointees) or `@ptr mut [T]` (for mutable pointees) via `ParamPassing`, failing closed on invalid/unmatched patterns or non-buffer/opaque parameters.
+- Real-world `libzstd` roundtrip example in [`examples/zstd`](examples/zstd/README.md) combining `--pkg-config libzstd` and `--slice` with zero `std.Unsafe`.
 - `--pkg-config <PKG>` (using `$PKG_CONFIG` or `pkg-config`) and `-l`/`--lib`, `-L`/`--lib-dir` CLI options to resolve preprocessor/linker flags automatically across Clang, `--verify`, and generated `package.blood` `ffi` snippets.
 - `ManifestLinkConfig` and `common: Link { libs, ld_flags }` generation in `render_manifest_snippet`, enforcing Blood's allowed `-L` whitelist prefixes.
 

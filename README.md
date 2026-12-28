@@ -36,7 +36,10 @@ blood pkg add github:untacorp/blood-bindgen@v0.1.0 --path pkg/codegen --name bin
 
 ## Quick Start
 
-A complete self-contained example lives in [`examples/c_vec`](examples/c_vec/README.md):
+Two complete examples are included under `examples/`:
+
+- [`examples/c_vec`](examples/c_vec/README.md): Self-contained C library calling into Blood callbacks and structs.
+- [`examples/zstd`](examples/zstd/README.md): System `libzstd` compression/decompression roundtrip via `--pkg-config libzstd` and `--slice` (`@ptr` slices) with **zero `std.Unsafe`**.
 
 ```sh
 ./blood-bindgen examples/c_vec/native/c_vec.h \
@@ -49,6 +52,7 @@ A complete self-contained example lives in [`examples/c_vec`](examples/c_vec/REA
   --symbol-glob "cvec_*"
 
 (cd examples/c_vec && blood check && blood test && blood run)
+(cd examples/zstd && blood check && blood test && blood run)
 ```
 
 ## Usage & Options
@@ -75,6 +79,7 @@ blood-bindgen path/to/header.h \
 - `--target <TRIPLE>`: Forward target triple to Clang AST parsing and `--verify` layout checks (`$BLOOD_CC` overrides the C compiler binary, defaulting to `clang`).
 - `--allow-prefix <PATH>`: Include declarations from headers under `PATH` even when resolved inside system include directories (repeatable).
 - `--symbol-glob <GLOB>`: Emit `ffi: Ffi { symbols: [...] }` wildcard pattern(s) instead of listing every symbol individually.
+- `--slice <FN.PARAM>`: Explicitly map pointer/array buffer parameters (matching `<function_glob>.<param_glob>`) to Blood `@ptr Option<[T]>` (`const`) or `@ptr mut [T]` (`mut`) slices so callers can pass `str`, `[T]`, or `Vec<T>` without `std.Unsafe`. Fails closed if invalid, unmatched, or targeting non-buffer/opaque parameters.
 - `--no-macros`: Skip extracting object-like `#define` numeric, float, and string literal constants.
 - `--opaque-unsupported`: Emit layout-pinned opaque byte-array structs (`priv raw_bytes: [u8; N]`) instead of skipping records with bitfields, Blood-incompatible `@repr(C)` alignment/packing, or union members with target-sized integers.
 - `--include-system` / `--strict` / `-q`: Include all system headers, exit with status `2` on any unsupported declaration diagnostic, or suppress diagnostic summaries on stderr.
@@ -106,7 +111,7 @@ Verified on Linux `x86_64` against `blood-bindgen --verify` and `blood check`:
 
 ## Related Projects & Community
 
-- [`DiegoCraft26/blood-bindgen`](https://github.com/DiegoCraft26/blood-bindgen) — A companion Python-based Blood FFI generator, runtime verifier, and binding auditor (`check` command, `--wrap`, `--pkg-config`, and `@ptr` slice ergonomics) that inspired workflow features such as `--pkg-config` manifest integration here as we pursue a 100% Blood-native implementation and reusable Blood packages.
+- [`DiegoCraft26/blood-bindgen`](https://github.com/DiegoCraft26/blood-bindgen) — A companion Python-based Blood FFI generator, runtime verifier, and binding auditor (`check` command, `--wrap`, `--pkg-config`, and `@ptr` slice ergonomics) that inspired workflow features such as `--pkg-config` manifest integration and `@ptr` slice parameter opt-in (`--slice`) as we build a 100% Blood-native implementation and reusable Blood packages.
 
 ## License
 
