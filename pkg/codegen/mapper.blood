@@ -2,6 +2,8 @@
 namespace bindgen.codegen
 
 pub struct ManifestLinkConfig {
+    pub c_sources: Vec<str> = []
+    pub c_flags: Vec<str> = []
     pub libs: Vec<str> = []
     pub lib_dirs: Vec<str> = []
     pub ld_flags: Vec<str> = []
@@ -17,6 +19,9 @@ pub struct EmitConfig {
     pub manifest_symbol_globs: Vec<str> = []
     pub manifest_link: ManifestLinkConfig = ManifestLinkConfig {}
     pub slice_params: Vec<str> = []
+    pub emit_wrappers: bool = false
+    pub wrap_symbol_prefix: str = "blood_wrap_"
+    pub variadic_specs: Vec<str> = []
 }
 
 pub struct ResolvedRecordField {
@@ -80,6 +85,7 @@ pub struct GeneratedBundle {
     pub config: EmitConfig
     pub blood_source: str
     pub manifest_snippet: str
+    pub wrap_c_source: str
     pub verify_c_source: str
     pub verify_blood_source: str
     pub diagnostics: Vec<bindgen.ir.Diagnostic>
@@ -115,6 +121,8 @@ pub struct PlannedUnit {
     pub typedefs: Vec<EmittedTypedef>
     pub functions: Vec<EmittedFunction>
     pub constants: Vec<EmittedConstant>
+    pub wrappers: Vec<EmittedWrapper>
+    pub c_type_spellings: Map<u64, str>
     pub diagnostics: Vec<bindgen.ir.Diagnostic>
     pub emitted_symbols: Vec<str>
 }
@@ -447,24 +455,164 @@ priv fn parse_slice_rules(
     rules
 }
 
+priv struct VariadicArgSpec {
+    suffix: str
+    c_type: str
+    blood_ty: str
+}
+
+priv struct VariadicRule {
+    raw: str
+    fn_glob: str
+    suffix: str
+    c_types: Vec<str>
+    blood_tys: Vec<str>
+    matched: bool
+}
+
+priv fn strip_r_hash(s: str) -> str {
+    if s.starts_with("r#") && s.len() > 2 {
+        return s[2..s.len()].clone()
+    }
+    s.clone()
+}
+
+priv fn parse_variadic_arg_token(tok: str) -> Option<VariadicArgSpec> {
+    match tok {
+        "i32" => .Some(VariadicArgSpec { suffix: "i32", c_type: "int", blood_ty: "i32" })
+        "u32" => .Some(VariadicArgSpec { suffix: "u32", c_type: "unsigned int", blood_ty: "u32" })
+        "i64" => .Some(VariadicArgSpec { suffix: "i64", c_type: "int64_t", blood_ty: "i64" })
+        "u64" => .Some(VariadicArgSpec { suffix: "u64", c_type: "uint64_t", blood_ty: "u64" })
+        "long" => .Some(VariadicArgSpec { suffix: "long", c_type: "long", blood_ty: "std.ffi.CLong" })
+        "ulong" => .Some(VariadicArgSpec { suffix: "ulong", c_type: "unsigned long", blood_ty: "std.ffi.CULong" })
+        "size" => .Some(VariadicArgSpec { suffix: "size", c_type: "size_t", blood_ty: "std.ffi.CSize" })
+        "ssize" => .Some(VariadicArgSpec { suffix: "ssize", c_type: "ptrdiff_t", blood_ty: "std.ffi.CSsize" })
+        "f64" => .Some(VariadicArgSpec { suffix: "f64", c_type: "double", blood_ty: "f64" })
+        "cstr" | "str" => .Some(VariadicArgSpec { suffix: "cstr", c_type: "const char *", blood_ty: "Option<std.ffi.CStr>" })
+        "ptr" => .Some(VariadicArgSpec { suffix: "ptr", c_type: "const void *", blood_ty: "Option<std.ffi.Ptr<()>>" })
+        "mut_ptr" => .Some(VariadicArgSpec { suffix: "mut_ptr", c_type: "void *", blood_ty: "Option<std.ffi.MutPtr<()>>" })
+        _ => .None
+    }
+}
+
+priv fn parse_variadic_rules(
+    specs: Vec<str>,
+    mut diagnostics: Vec<bindgen.ir.Diagnostic>,
+) -> Vec<VariadicRule> {
+    let rules: Vec<VariadicRule> = []
+    for raw in specs {
+        let eq_opt: Option<u64> = try {
+            .Some(raw.find("=")?)
+        } catch {
+            NotFound => .None
+        }
+        let .Some(eq_idx) = eq_opt else {
+            diagnostics.push(bindgen.ir.Diagnostic {
+                severity: .Warning,
+                symbol: raw.clone(),
+                reason: .VariadicFunction,
+                message: "invalid `--variadic` spec `${raw}`: expected `<function_glob>=<type1,type2,...>`",
+            })
+            continue
+        }
+        let fn_glob = raw[0..eq_idx].trim()
+        let rhs = raw[eq_idx + 1..raw.len()].trim()
+        if fn_glob.len() == 0 {
+            diagnostics.push(bindgen.ir.Diagnostic {
+                severity: .Warning,
+                symbol: raw.clone(),
+                reason: .VariadicFunction,
+                message: "invalid `--variadic` spec `${raw}`: missing function glob before `=`",
+            })
+            continue
+        }
+
+        let c_types: Vec<str> = []
+        let blood_tys: Vec<str> = []
+        let suffixes: Vec<str> = []
+        let valid = true
+
+        if rhs.len() > 0 && rhs != "void" {
+            let parts = rhs.split(",")
+            for part in parts {
+                let tok = part.trim()
+                if parse_variadic_arg_token(tok) is .Some(spec) {
+                    c_types.push(spec.c_type)
+                    blood_tys.push(spec.blood_ty)
+                    suffixes.push(spec.suffix)
+                } else {
+                    diagnostics.push(bindgen.ir.Diagnostic {
+                        severity: .Warning,
+                        symbol: raw.clone(),
+                        reason: .VariadicFunction,
+                        message: "unknown variadic type `${tok}` in `${raw}` (supported: i32, u32, i64, u64, long, ulong, size, ssize, f64, cstr, ptr, mut_ptr, void)",
+                    })
+                    valid = false
+                    break
+                }
+            }
+        }
+        if !valid {
+            continue
+        }
+        let suffix = if suffixes.len() == 0 { "va" } else { std.text.join(suffixes, "_") }
+        rules.push(VariadicRule {
+            raw: raw.clone(),
+            fn_glob,
+            suffix,
+            c_types,
+            blood_tys,
+            matched: false,
+        })
+    }
+    rules
+}
+
+priv fn clone_params(params: [EmittedParam]) -> Vec<EmittedParam> {
+    let out: Vec<EmittedParam> = []
+    for p in params {
+        out.push(EmittedParam {
+            blood_name: p.blood_name.clone(),
+            blood_ty: p.blood_ty.clone(),
+            passing: p.passing,
+        })
+    }
+    out
+}
+
+priv fn validate_fn_c_declarators(
+    unit: bindgen.ir.TranslationUnit,
+    param_tys: [bindgen.ir.TypeId],
+    ret_ty: bindgen.ir.TypeId,
+    c_type_spellings: Map<u64, str>,
+) -> bool {
+    for p_ty in param_tys {
+        if format_c_declarator(unit, p_ty, c_type_spellings, "_bw_p", true) is .None {
+            return false
+        }
+    }
+    format_c_declarator(unit, ret_ty, c_type_spellings, "_bw_ret(void)", false) is .Some(_)
+}
+
 priv fn plan_function_item(
     unit: bindgen.ir.TranslationUnit,
     id: bindgen.ir.DeclId,
     d: view bindgen.ir.Decl,
     f: view bindgen.ir.FunctionDecl,
+    config: EmitConfig,
+    c_type_spellings: Map<u64, str>,
     mut slice_rules: Vec<SliceRule>,
+    mut variadic_rules: Vec<VariadicRule>,
+    mut used_fn_names: Set<str>,
+    mut used_wrap_c_syms: Set<str>,
     mut mctx: MapperCtx,
     mut functions: Vec<EmittedFunction>,
     mut emitted_symbols: Vec<str>,
+    mut wrappers: Vec<EmittedWrapper>,
     mut diagnostics: Vec<bindgen.ir.Diagnostic>,
 ) {
-    if f.is_variadic {
-        diagnostics.push(bindgen.ir.Diagnostic {
-            severity: .Warning,
-            symbol: f.c_symbol.clone(),
-            reason: .VariadicFunction,
-            message: "variadic C functions (`...`) cannot cross Blood `extern service`",
-        })
+    let is_inline_wrap = f.linkage is .StaticInline
+    if is_inline_wrap && !config.emit_wrappers {
         return
     }
     if !(f.conv is .C) {
@@ -478,7 +626,159 @@ priv fn plan_function_item(
     }
 
     let fn_blood_name = mctx.decl_names.get_cloned(id.index()) ?? sanitize_ident(f.c_symbol, "fn_${id.index()}")
+
+    if f.is_variadic {
+        let matching_vrs: Vec<u64> = []
+        if config.emit_wrappers {
+            for vi in 0..variadic_rules.len() {
+                let vr = variadic_rules[vi]
+                if glob_match(vr.fn_glob, f.c_symbol) || glob_match(vr.fn_glob, fn_blood_name) {
+                    variadic_rules[vi].matched = true
+                    matching_vrs.push(vi)
+                }
+            }
+        }
+        if matching_vrs.len() == 0 {
+            diagnostics.push(bindgen.ir.Diagnostic {
+                severity: .Warning,
+                symbol: f.c_symbol.clone(),
+                reason: .VariadicFunction,
+                message: "variadic C functions (`...`) cannot cross Blood `extern service`",
+            })
+            return
+        }
+
+        let fixed_params: Vec<EmittedParam> = []
+        let fixed_param_tys: Vec<bindgen.ir.TypeId> = []
+        let used_param_names = Set.new<str>()
+        for i in 0..f.params.len() {
+            let p = f.params[i]
+            let raw_p_name = p.name ?? "arg_${i}"
+            let p_name = claim_unique_name(
+                sanitize_ident(raw_p_name, "arg_${i}"),
+                mut used_param_names,
+            )
+            let want_slice = false
+            for ri in 0..slice_rules.len() {
+                let rule = slice_rules[ri]
+                let fn_hit = glob_match(rule.fn_glob, f.c_symbol) || glob_match(rule.fn_glob, fn_blood_name)
+                let param_hit = glob_match(rule.param_glob, raw_p_name) || glob_match(rule.param_glob, p_name)
+                if fn_hit && param_hit {
+                    want_slice = true
+                    slice_rules[ri].attempted = true
+                }
+            }
+            let mapped = if want_slice {
+                map_slice_param(unit, p.ty, mut mctx)
+            } else {
+                map_type(unit, p.ty, .FnParam, mut mctx, 0)
+            }
+            match mapped {
+                .Ok(pm) => {
+                    fixed_params.push(EmittedParam {
+                        blood_name: p_name,
+                        blood_ty: pm.blood_ty,
+                        passing: pm.passing,
+                    })
+                    fixed_param_tys.push(p.ty)
+                }
+                .Unsupported { reason, detail } => {
+                    diagnostics.push(bindgen.ir.Diagnostic {
+                        severity: .Warning,
+                        symbol: f.c_symbol.clone(),
+                        reason,
+                        message: detail,
+                    })
+                    return
+                }
+            }
+        }
+
+        let is_void_ret = is_void_type(unit, f.ret_ty)
+        let mapped_ret: Option<str> = .None
+        if !is_void_ret {
+            match map_type(unit, f.ret_ty, .FnReturn, mut mctx, 0) {
+                .Ok(rm) => mapped_ret = .Some(rm.blood_ty)
+                .Unsupported { reason, detail } => {
+                    diagnostics.push(bindgen.ir.Diagnostic {
+                        severity: .Warning,
+                        symbol: f.c_symbol.clone(),
+                        reason,
+                        message: detail,
+                    })
+                    return
+                }
+            }
+        }
+        if !validate_fn_c_declarators(unit, fixed_param_tys.view_of(), f.ret_ty, c_type_spellings) {
+            diagnostics.push(bindgen.ir.Diagnostic {
+                severity: .Warning,
+                symbol: f.c_symbol.clone(),
+                reason: .UnresolvedType,
+                message: "cannot synthesize valid C wrapper declarator for variadic function",
+            })
+            return
+        }
+
+        let base_fn = strip_r_hash(fn_blood_name)
+        for vi in matching_vrs {
+            let vr = variadic_rules[vi]
+            let spec_params = clone_params(fixed_params.view_of())
+            let spec_used = Set.new<str>()
+            for sp in spec_params {
+                let _ = spec_used.insert(sp.blood_name.clone())
+            }
+            for j in 0..vr.blood_tys.len() {
+                let vname = claim_unique_name("varg_${j}", mut spec_used)
+                spec_params.push(EmittedParam {
+                    blood_name: vname,
+                    blood_ty: vr.blood_tys[j].clone(),
+                    passing: .Borrow,
+                })
+            }
+
+            let spec_blood_name = claim_unique_name(
+                sanitize_ident("${base_fn}_${vr.suffix}", "${base_fn}_va"),
+                mut used_fn_names,
+            )
+            let c_wrap_sym = claim_unique_name(
+                "${config.wrap_symbol_prefix}${f.c_symbol}_${vr.suffix}",
+                mut used_wrap_c_syms,
+            )
+            emitted_symbols.push(c_wrap_sym.clone())
+            functions.push(EmittedFunction {
+                decl_id: id,
+                blood_name: spec_blood_name,
+                c_symbol: c_wrap_sym.clone(),
+                params: spec_params,
+                ret_ty: mapped_ret.clone(),
+                doc: d.doc.clone(),
+            })
+
+            let spec_fixed_tys: Vec<bindgen.ir.TypeId> = []
+            for ft in fixed_param_tys {
+                spec_fixed_tys.push(ft)
+            }
+            let spec_extra_c: Vec<str> = []
+            for ect in vr.c_types {
+                spec_extra_c.push(ect.clone())
+            }
+            wrappers.push(EmittedWrapper {
+                c_wrapper_symbol: c_wrap_sym,
+                kind: .VariadicCall {
+                    orig_c_symbol: f.c_symbol.clone(),
+                    fixed_param_tys: spec_fixed_tys,
+                    extra_c_types: spec_extra_c,
+                    ret_ty: f.ret_ty,
+                    is_void_ret,
+                },
+            })
+        }
+        return
+    }
+
     let mapped_params: Vec<EmittedParam> = []
+    let raw_param_tys: Vec<bindgen.ir.TypeId> = []
     let used_param_names = Set.new<str>()
 
     for i in 0..f.params.len() {
@@ -510,6 +810,7 @@ priv fn plan_function_item(
                     blood_ty: pm.blood_ty,
                     passing: pm.passing,
                 })
+                raw_param_tys.push(p.ty)
             }
             .Unsupported { reason, detail } => {
                 diagnostics.push(bindgen.ir.Diagnostic {
@@ -523,8 +824,9 @@ priv fn plan_function_item(
         }
     }
 
+    let is_void_ret = is_void_type(unit, f.ret_ty)
     let mapped_ret: Option<str> = .None
-    if !is_void_type(unit, f.ret_ty) {
+    if !is_void_ret {
         match map_type(unit, f.ret_ty, .FnReturn, mut mctx, 0) {
             .Ok(rm) => mapped_ret = .Some(rm.blood_ty)
             .Unsupported { reason, detail } => {
@@ -539,6 +841,41 @@ priv fn plan_function_item(
         }
     }
 
+    if is_inline_wrap {
+        if !validate_fn_c_declarators(unit, raw_param_tys.view_of(), f.ret_ty, c_type_spellings) {
+            diagnostics.push(bindgen.ir.Diagnostic {
+                severity: .Warning,
+                symbol: f.c_symbol.clone(),
+                reason: .UnresolvedType,
+                message: "cannot synthesize valid C wrapper declarator for inline function",
+            })
+            return
+        }
+        let wrap_sym = claim_unique_name(
+            "${config.wrap_symbol_prefix}${f.c_symbol}",
+            mut used_wrap_c_syms,
+        )
+        emitted_symbols.push(wrap_sym.clone())
+        functions.push(EmittedFunction {
+            decl_id: id,
+            blood_name: fn_blood_name,
+            c_symbol: wrap_sym.clone(),
+            params: mapped_params,
+            ret_ty: mapped_ret,
+            doc: d.doc.clone(),
+        })
+        wrappers.push(EmittedWrapper {
+            c_wrapper_symbol: wrap_sym,
+            kind: .InlineCall {
+                orig_c_symbol: f.c_symbol.clone(),
+                param_tys: raw_param_tys,
+                ret_ty: f.ret_ty,
+                is_void_ret,
+            },
+        })
+        return
+    }
+
     emitted_symbols.push(f.c_symbol.clone())
     functions.push(EmittedFunction {
         decl_id: id,
@@ -548,6 +885,175 @@ priv fn plan_function_item(
         ret_ty: mapped_ret,
         doc: d.doc.clone(),
     })
+}
+
+priv fn plan_global_var_item(
+    unit: bindgen.ir.TranslationUnit,
+    id: bindgen.ir.DeclId,
+    d: view bindgen.ir.Decl,
+    g: view bindgen.ir.GlobalVarDecl,
+    config: EmitConfig,
+    c_type_spellings: Map<u64, str>,
+    mut used_fn_names: Set<str>,
+    mut used_wrap_c_syms: Set<str>,
+    mut mctx: MapperCtx,
+    mut functions: Vec<EmittedFunction>,
+    mut emitted_symbols: Vec<str>,
+    mut wrappers: Vec<EmittedWrapper>,
+    mut diagnostics: Vec<bindgen.ir.Diagnostic>,
+) {
+    if !config.emit_wrappers {
+        return
+    }
+
+    let get_blood_name = mctx.decl_names.get_cloned(id.index()) ?? sanitize_ident(g.c_symbol, "var_${id.index()}")
+    let base_ty_id = unwrap_typedef_id(unit, g.ty, 0)
+    let is_array = match unit.get_type_view(base_ty_id) {
+        .Some(vn) => match vn.kind {
+            .Array { .. } | .IncompleteArray { .. } => true
+            .Scalar { .. } | .Pointer { .. } | .TypedefRef { .. }
+            | .RecordRef { .. } | .EnumRef { .. } | .FunctionProto { .. }
+            | .Unsupported { .. } => false
+        }
+        .None => false
+    }
+
+    if is_array {
+        let .Some(vn) = unit.get_type_view(base_ty_id) else { return }
+        match vn.kind {
+            .Array { elem, elem_qual, .. } | .IncompleteArray { elem, elem_qual } => {
+                let ptr_ret = map_pointer_type(unit, elem, elem_qual, .FnReturn, mut mctx, 0)
+                let c_ok = format_c_pointer_declarator(unit, elem, elem_qual, c_type_spellings, "_bw_get(void)") is .Some(_)
+                match ptr_ret {
+                    .Ok(rm) => {
+                        if !c_ok {
+                            diagnostics.push(bindgen.ir.Diagnostic {
+                                severity: .Warning,
+                                symbol: g.c_symbol.clone(),
+                                reason: .UnresolvedType,
+                                message: "cannot synthesize C declarator for global array getter",
+                            })
+                            return
+                        }
+                        let wrap_sym = claim_unique_name(
+                            "${config.wrap_symbol_prefix}${g.c_symbol}_get",
+                            mut used_wrap_c_syms,
+                        )
+                        emitted_symbols.push(wrap_sym.clone())
+                        functions.push(EmittedFunction {
+                            decl_id: id,
+                            blood_name: get_blood_name,
+                            c_symbol: wrap_sym.clone(),
+                            params: [],
+                            ret_ty: .Some(rm.blood_ty),
+                            doc: d.doc.clone(),
+                        })
+                        wrappers.push(EmittedWrapper {
+                            c_wrapper_symbol: wrap_sym,
+                            kind: .GlobalGet {
+                                orig_c_symbol: g.c_symbol.clone(),
+                                var_ty: g.ty,
+                                is_array_decay: true,
+                            },
+                        })
+                    }
+                    .Unsupported { reason, detail } => {
+                        diagnostics.push(bindgen.ir.Diagnostic {
+                            severity: .Warning,
+                            symbol: g.c_symbol.clone(),
+                            reason,
+                            message: detail,
+                        })
+                    }
+                }
+            }
+            .Scalar { .. } | .Pointer { .. } | .TypedefRef { .. }
+            | .RecordRef { .. } | .EnumRef { .. } | .FunctionProto { .. } | .Unsupported { .. } => {}
+        }
+        return
+    }
+
+    let get_res = map_type(unit, g.ty, .FnReturn, mut mctx, 0)
+    let c_get_ok = format_c_declarator(unit, g.ty, c_type_spellings, "_bw_get(void)", false) is .Some(_)
+    match get_res {
+        .Ok(rm) => {
+            if !c_get_ok {
+                diagnostics.push(bindgen.ir.Diagnostic {
+                    severity: .Warning,
+                    symbol: g.c_symbol.clone(),
+                    reason: .UnresolvedType,
+                    message: "cannot synthesize C declarator for global variable",
+                })
+                return
+            }
+            let wrap_get = claim_unique_name(
+                "${config.wrap_symbol_prefix}${g.c_symbol}_get",
+                mut used_wrap_c_syms,
+            )
+            emitted_symbols.push(wrap_get.clone())
+            functions.push(EmittedFunction {
+                decl_id: id,
+                blood_name: get_blood_name.clone(),
+                c_symbol: wrap_get.clone(),
+                params: [],
+                ret_ty: .Some(rm.blood_ty),
+                doc: d.doc.clone(),
+            })
+            wrappers.push(EmittedWrapper {
+                c_wrapper_symbol: wrap_get,
+                kind: .GlobalGet {
+                    orig_c_symbol: g.c_symbol.clone(),
+                    var_ty: g.ty,
+                    is_array_decay: false,
+                },
+            })
+        }
+        .Unsupported { reason, detail } => {
+            diagnostics.push(bindgen.ir.Diagnostic {
+                severity: .Warning,
+                symbol: g.c_symbol.clone(),
+                reason,
+                message: detail,
+            })
+            return
+        }
+    }
+
+    if !g.is_const {
+        if map_type(unit, g.ty, .FnParam, mut mctx, 0) is .Ok(pm) {
+            if format_c_declarator(unit, g.ty, c_type_spellings, "_bw_val", false) is .Some(_) {
+                let raw_set = "set_${strip_r_hash(get_blood_name)}"
+                let set_blood_name = claim_unique_name(
+                    sanitize_ident(raw_set, "set_var_${id.index()}"),
+                    mut used_fn_names,
+                )
+                let wrap_set = claim_unique_name(
+                    "${config.wrap_symbol_prefix}${g.c_symbol}_set",
+                    mut used_wrap_c_syms,
+                )
+                emitted_symbols.push(wrap_set.clone())
+                functions.push(EmittedFunction {
+                    decl_id: id,
+                    blood_name: set_blood_name,
+                    c_symbol: wrap_set.clone(),
+                    params: [EmittedParam {
+                        blood_name: "value",
+                        blood_ty: pm.blood_ty,
+                        passing: pm.passing,
+                    }],
+                    ret_ty: .None,
+                    doc: d.doc.clone(),
+                })
+                wrappers.push(EmittedWrapper {
+                    c_wrapper_symbol: wrap_set,
+                    kind: .GlobalSet {
+                        orig_c_symbol: g.c_symbol.clone(),
+                        var_ty: g.ty,
+                    },
+                })
+            }
+        }
+    }
 }
 
 priv fn plan_constant_item(
@@ -622,7 +1128,7 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
                     enum_layouts.insert(id.index(), l)
                 }
             }
-            .Typedef(_) | .Function(_) | .Constant(_) => {}
+            .Typedef(_) | .Function(_) | .GlobalVar(_) | .Constant(_) => {}
         }
     }
 
@@ -647,7 +1153,22 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
     let functions: Vec<EmittedFunction> = []
     let constants: Vec<EmittedConstant> = []
     let emitted_symbols: Vec<str> = []
+    let wrappers: Vec<EmittedWrapper> = []
+    let used_wrap_c_syms = Set.new<str>()
     let slice_rules = parse_slice_rules(config.slice_params, mut diagnostics)
+    let variadic_rules: Vec<VariadicRule> = if config.emit_wrappers {
+        parse_variadic_rules(config.variadic_specs, mut diagnostics)
+    } else {
+        if config.variadic_specs.len() > 0 {
+            diagnostics.push(bindgen.ir.Diagnostic {
+                severity: .Warning,
+                symbol: config.variadic_specs[0].clone(),
+                reason: .VariadicFunction,
+                message: "`--variadic` requires `--wrap-c <FILE>` to generate C wrapper shims",
+            })
+        }
+        []
+    }
 
     for id in unit.top_decls {
         let .Some(d) = unit.get_decl_view(id) else { continue }
@@ -685,7 +1206,14 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
                 }
             }
             .Function(f) => plan_function_item(
-                unit, id, d, f, mut slice_rules, mut mctx, mut functions, mut emitted_symbols, mut diagnostics,
+                unit, id, d, f, config, names.c_type_spellings,
+                mut slice_rules, mut variadic_rules, mut names.used_fn_names, mut used_wrap_c_syms,
+                mut mctx, mut functions, mut emitted_symbols, mut wrappers, mut diagnostics,
+            )
+            .GlobalVar(g) => plan_global_var_item(
+                unit, id, d, g, config, names.c_type_spellings,
+                mut names.used_fn_names, mut used_wrap_c_syms,
+                mut mctx, mut functions, mut emitted_symbols, mut wrappers, mut diagnostics,
             )
             .Constant(val) => plan_constant_item(id, d, val, mctx, mut constants)
         }
@@ -701,6 +1229,16 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
             })
         }
     }
+    for vr in variadic_rules {
+        if !vr.matched {
+            diagnostics.push(bindgen.ir.Diagnostic {
+                severity: .Warning,
+                symbol: vr.raw.clone(),
+                reason: .VariadicFunction,
+                message: "`--variadic` pattern did not match any C variadic function",
+            })
+        }
+    }
 
     PlannedUnit {
         config: config.clone(),
@@ -709,6 +1247,8 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
         typedefs,
         functions,
         constants,
+        wrappers,
+        c_type_spellings: names.c_type_spellings,
         diagnostics,
         emitted_symbols,
     }

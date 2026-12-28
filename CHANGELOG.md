@@ -5,6 +5,8 @@ All notable changes to `blood-bindgen` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- C wrapper generation (`--wrap-c <FILE>`, `--wrap-prefix <PREFIX>`) via [`emit_wrap.blood`](pkg/codegen/emit_wrap.blood) supporting `static inline` C helpers, `extern` global variables (`GlobalVarDecl` getters, array-decay pointers, and mutable setters), and `--variadic <FN=TYPES>` fixed-arity specializations (`i32`, `u32`, `i64`, `u64`, `long`, `ulong`, `size`, `ssize`, `f64`, `cstr`, `ptr`, `mut_ptr`, `void`).
+- Automatic `c_sources` / `c_flags` emission and wrapper symbol glob inclusion in `render_manifest_snippet`, plus `$BLOOD_CC` C syntax verification of generated wrappers during `--verify`.
 - Explicit `--slice <FN.PARAM>` opt-in (wildcard `<function_glob>.<param_glob>`) mapping C pointer/array buffer parameters to safe `@ptr Option<[T]>` (for `const` pointees) or `@ptr mut [T]` (for mutable pointees) via `ParamPassing`, failing closed on invalid/unmatched patterns or non-buffer/opaque parameters.
 - Real-world `libzstd` roundtrip example in [`examples/zstd`](examples/zstd/README.md) combining `--pkg-config libzstd` and `--slice` with zero `std.Unsafe`.
 - `--pkg-config <PKG>` (using `$PKG_CONFIG` or `pkg-config`) and `-l`/`--lib`, `-L`/`--lib-dir` CLI options to resolve preprocessor/linker flags automatically across Clang, `--verify`, and generated `package.blood` `ffi` snippets.

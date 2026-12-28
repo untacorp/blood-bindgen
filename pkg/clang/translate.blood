@@ -8,13 +8,15 @@ priv const CX_CURSOR_ENUM_DECL: i32 = 5
 priv const CX_CURSOR_FIELD_DECL: i32 = 6
 priv const CX_CURSOR_ENUM_CONSTANT_DECL: i32 = 7
 priv const CX_CURSOR_FUNCTION_DECL: i32 = 8
+priv const CX_CURSOR_VAR_DECL: i32 = 9
 priv const CX_CURSOR_TYPEDEF_DECL: i32 = 20
 priv const CX_CURSOR_PACKED_ATTR: i32 = 408
 priv const CX_CURSOR_MACRO_DEFINITION: i32 = 501
 
-// Subset of `enum CX_StorageClass` from `clang-c/Index.h`.
+// Subset of `enum CX_StorageClass` and `enum CXLinkageKind` from `clang-c/Index.h`.
 priv const CX_SC_EXTERN: i32 = 2
 priv const CX_SC_STATIC: i32 = 3
+priv const CX_LINKAGE_EXTERNAL: i32 = 4
 
 // Subset of `enum CXTypeKind` from `clang-c/Index.h`.
 priv const CX_TYPE_VOID: i32 = 2
@@ -474,6 +476,9 @@ priv fn translate_top_decl(
     if c.kind == CX_CURSOR_FUNCTION_DECL {
         return translate_function_decl(c, is_top_level, mut ctx)?
     }
+    if c.kind == CX_CURSOR_VAR_DECL {
+        return translate_var_decl(c, is_top_level, mut ctx)?
+    }
     if c.kind == CX_CURSOR_MACRO_DEFINITION {
         return translate_macro_definition(c, is_top_level, mut ctx)
     }
@@ -617,7 +622,7 @@ priv fn translate_enum_decl(
         } else {
             match ctx.unit.decls[existing.index()].kind {
                 .Enum(prev) => prev.is_definition
-                .Record(_) | .Typedef(_) | .Function(_) | .Constant(_) => false
+                .Record(_) | .Typedef(_) | .Function(_) | .GlobalVar(_) | .Constant(_) => false
             }
         }
         if can_skip {
@@ -707,12 +712,16 @@ priv fn translate_function_decl(
     mut ctx: TranslateCtx,
 ) -> Option<bindgen.ir.DeclId> needs { Libclang } fails { Error } {
     let storage = Libclang.cursor_get_storage_class(c)
-    // Skip internal-linkage (`static` / `static inline`) and C99 unexported `inline` functions.
-    if storage == CX_SC_STATIC {
+    let is_static = storage == CX_SC_STATIC
+    let is_inlined = Libclang.cursor_is_function_inlined(c) != 0
+    let is_def = Libclang.cursor_is_definition(c) != 0
+    if is_static && !is_inlined && !is_def {
         return .None
     }
-    if Libclang.cursor_is_function_inlined(c) != 0 && storage != CX_SC_EXTERN {
-        return .None
+    let linkage = if is_static || (is_inlined && storage != CX_SC_EXTERN) {
+        bindgen.ir.FnLinkage.StaticInline
+    } else {
+        bindgen.ir.FnLinkage.Extern
     }
 
     let sym = cx_string_to_str(Libclang.get_cursor_spelling(c))
@@ -757,6 +766,43 @@ priv fn translate_function_decl(
             params,
             is_variadic: is_var,
             conv,
+            linkage,
+        }),
+    }
+    .Some(ctx.unit.upsert_decl(move decl, is_top_level))
+}
+
+priv fn translate_var_decl(
+    c: CxCursor,
+    is_top_level: bool,
+    mut ctx: TranslateCtx,
+) -> Option<bindgen.ir.DeclId> needs { Libclang } fails { Error } {
+    if Libclang.get_cursor_linkage(c) != CX_LINKAGE_EXTERNAL {
+        return .None
+    }
+    if Libclang.cursor_get_storage_class(c) == CX_SC_STATIC {
+        return .None
+    }
+    let sym = cx_string_to_str(Libclang.get_cursor_spelling(c))
+    if sym.len() == 0 {
+        return .None
+    }
+    let origin = cursor_origin(c, mut ctx)
+    let usr = cursor_usr_or_fallback(c, origin, sym)
+    let doc = non_empty_opt(cx_string_to_str(Libclang.get_cursor_brief_comment(c)))
+    let var_ty_cx = Libclang.get_cursor_type(c)
+    let is_const = Libclang.is_const_qualified(var_ty_cx) != 0
+    let ty = translate_type(var_ty_cx, mut ctx, 0)?
+
+    let decl = bindgen.ir.Decl {
+        name: .Some(sym.clone()),
+        usr,
+        origin,
+        doc,
+        kind: .GlobalVar(bindgen.ir.GlobalVarDecl {
+            c_symbol: sym,
+            ty,
+            is_const,
         }),
     }
     .Some(ctx.unit.upsert_decl(move decl, is_top_level))

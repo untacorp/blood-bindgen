@@ -148,7 +148,7 @@ priv fn build_name_table(
                     }
                 }
             }
-            .Function(_) | .Constant(_) => {}
+            .Function(_) | .GlobalVar(_) | .Constant(_) => {}
         }
     }
 
@@ -176,9 +176,18 @@ priv fn build_name_table(
                 }
             }
             .Function(f) => {
-                let base = strip_prefix_ident(f.c_symbol, config.strip_fn_prefix)
-                let unique = claim_unique_name(base, mut used_fn_names)
-                decl_names.insert(id.index(), unique)
+                if f.linkage is .Extern || config.emit_wrappers {
+                    let base = strip_prefix_ident(f.c_symbol, config.strip_fn_prefix)
+                    let unique = claim_unique_name(base, mut used_fn_names)
+                    decl_names.insert(id.index(), unique)
+                }
+            }
+            .GlobalVar(g) => {
+                if config.emit_wrappers {
+                    let base = strip_prefix_ident(g.c_symbol, config.strip_fn_prefix)
+                    let unique = claim_unique_name(base, mut used_fn_names)
+                    decl_names.insert(id.index(), unique)
+                }
             }
             .Constant(_) => {
                 let raw_name = owned_or(d.name, "CONST_${id.index()}")

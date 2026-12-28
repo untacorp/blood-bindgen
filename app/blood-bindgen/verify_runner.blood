@@ -15,10 +15,10 @@ priv fn resolve_c_compiler() -> str needs { std.sys.Env } {
     "clang"
 }
 
-/// Writes `verify_c_source` into a temporary file and checks all `_Static_assert` layout
-/// assertions using the host C compiler (`$BLOOD_CC` or `clang -fsyntax-only` with matching
-/// dialect and preprocessor flags).
-pub fn run_c_layout_check(
+/// Writes `c_source` into a temporary file named `file_name` and checks it with the host C
+/// compiler (`$BLOOD_CC` or `clang -fsyntax-only` with matching dialect and preprocessor flags).
+pub fn run_c_syntax_check(
+    file_name: str,
     c_source: str,
     header_dir: str,
     clang_args: Vec<str>,
@@ -30,7 +30,7 @@ pub fn run_c_layout_check(
     }
     defer std.test.TempDir.close_quiet(move tmp)
 
-    let verify_c_path = std.path.join(tmp.path(), "verify_layout.c")
+    let verify_c_path = std.path.join(tmp.path(), file_name)
     std.sys.write_text(verify_c_path, c_source) catch {
         std.sys.IoError { kind, path } => fail VerifyFailure.ToolIo {
             message: "failed to write `${path}`: ${kind}",
@@ -58,4 +58,13 @@ pub fn run_c_layout_check(
         }
     }
     let _ = out
+}
+
+/// Checks all C11 `_Static_assert` layout assertions using the host C compiler.
+pub fn run_c_layout_check(
+    c_source: str,
+    header_dir: str,
+    clang_args: Vec<str>,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { VerifyFailure } {
+    run_c_syntax_check("verify_layout.c", c_source, header_dir, clang_args)?
 }

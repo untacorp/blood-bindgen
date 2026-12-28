@@ -103,6 +103,7 @@ pub extern service Libclang {
     fn cursor_is_anonymous_record(move c: CxCursor) -> u32 = "clang_Cursor_isAnonymousRecordDecl"
     fn get_cursor_spelling(move c: CxCursor) -> CxString = "clang_getCursorSpelling"
     fn get_cursor_usr(move c: CxCursor) -> CxString = "clang_getCursorUSR"
+    fn get_cursor_linkage(move c: CxCursor) -> i32 = "clang_getCursorLinkage"
     fn get_cursor_brief_comment(move c: CxCursor) -> CxString = "clang_Cursor_getBriefCommentText"
 
     fn get_cursor_location(move c: CxCursor) -> CxSourceLocation = "clang_getCursorLocation"

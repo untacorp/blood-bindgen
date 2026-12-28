@@ -869,3 +869,160 @@ test "glob_match and --slice map const/mut buffers to @ptr slices and flag inval
     assert !bad_bundle.blood_source.contains("fn copy_bytes")
     assert !bad_bundle.blood_source.contains("fn sum_pts")
 }
+
+test "emit_wrappers emits static inline, extern globals, and --variadic C shims + Blood bindings" {
+    let unit = bindgen.ir.TranslationUnit.new("wrap_demo.h")
+    let f = unit.intern_file("wrap_demo.h")
+    let origin = bindgen.ir.SourceOrigin { file: f, line: 1, col: 1, is_system_header: false, is_main_file: true }
+
+    let i32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .I32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "int",
+    })
+    let void_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .Void },
+        layout: .None,
+        c_spelling: "void",
+    })
+    let char_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .CharS },
+        layout: .Some(bindgen.ir.AbiLayout { size: 1, align: 1 }),
+        c_spelling: "char",
+    })
+    let cstr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: char_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const char *",
+    })
+    let cb_proto = unit.add_type(bindgen.ir.TypeNode {
+        kind: .FunctionProto {
+            proto: bindgen.ir.FunctionProto {
+                ret: i32_ty,
+                params: [i32_ty],
+                is_variadic: false,
+                conv: bindgen.ir.CallingConv.C,
+            },
+        },
+        layout: .None,
+        c_spelling: "int (int)",
+    })
+    let cb_ptr = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: cb_proto, pointee_qual: bindgen.ir.Qualifiers {} },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "int (*)(int)",
+    })
+    let arr4_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Array { elem: i32_ty, len: 4, elem_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 4 }),
+        c_spelling: "const int [4]",
+    })
+
+    // static inline function taking fn pointer parameter
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("api_apply_cb"),
+        usr: "c:@F@api_apply_cb",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "api_apply_cb",
+            ret_ty: i32_ty,
+            params: [
+                bindgen.ir.ParamDecl { name: .Some("x"), ty: i32_ty },
+                bindgen.ir.ParamDecl { name: .Some("cb"), ty: cb_ptr },
+            ],
+            is_variadic: false,
+            conv: bindgen.ir.CallingConv.C,
+            linkage: bindgen.ir.FnLinkage.StaticInline,
+        }),
+    }, true)
+
+    // variadic function
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("api_setopt"),
+        usr: "c:@F@api_setopt",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "api_setopt",
+            ret_ty: i32_ty,
+            params: [bindgen.ir.ParamDecl { name: .Some("opt"), ty: i32_ty }],
+            is_variadic: true,
+            conv: bindgen.ir.CallingConv.C,
+            linkage: bindgen.ir.FnLinkage.Extern,
+        }),
+    }, true)
+
+    // mutable scalar global, const scalar global, const array global
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("api_mode"),
+        usr: "c:@api_mode",
+        origin,
+        doc: .None,
+        kind: .GlobalVar(bindgen.ir.GlobalVarDecl { c_symbol: "api_mode", ty: i32_ty, is_const: false }),
+    }, true)
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("api_magic"),
+        usr: "c:@api_magic",
+        origin,
+        doc: .None,
+        kind: .GlobalVar(bindgen.ir.GlobalVarDecl { c_symbol: "api_magic", ty: i32_ty, is_const: true }),
+    }, true)
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("api_banner"),
+        usr: "c:@api_banner",
+        origin,
+        doc: .None,
+        kind: .GlobalVar(bindgen.ir.GlobalVarDecl { c_symbol: "api_banner", ty: cstr_ty, is_const: true }),
+    }, true)
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("api_table"),
+        usr: "c:@api_table",
+        origin,
+        doc: .None,
+        kind: .GlobalVar(bindgen.ir.GlobalVarDecl { c_symbol: "api_table", ty: arr4_ty, is_const: true }),
+    }, true)
+    let _ = void_ty
+
+    // Without emit_wrappers, static inline + globals are ignored and variadic emits warning.
+    let plain = generate(unit, EmitConfig {})
+    assert plain.wrap_c_source == ""
+    assert !plain.blood_source.contains("apply_cb")
+    assert !plain.blood_source.contains("api_mode")
+    assert plain.diagnostics.len() == 1
+
+    // With emit_wrappers + --variadic specializations:
+    let wrapped = generate(unit, EmitConfig {
+        strip_fn_prefix: .Some("api_"),
+        manifest_symbol_globs: ["api_*"],
+        manifest_link: ManifestLinkConfig {
+            c_sources: ["native/wrappers.c"],
+            c_flags: ["-std=gnu11"],
+        },
+        emit_wrappers: true,
+        wrap_symbol_prefix: "bw_",
+        variadic_specs: ["api_setopt=long", "api_setopt=cstr"],
+    })
+    assert wrapped.diagnostics.len() == 0
+    assert wrapped.blood_source.contains("fn apply_cb(x: i32, cb: fn(i32) -> i32) -> i32 = \"bw_api_apply_cb\"")
+    assert wrapped.blood_source.contains("fn setopt_long(opt: i32, varg_0: std.ffi.CLong) -> i32 = \"bw_api_setopt_long\"")
+    assert wrapped.blood_source.contains("fn setopt_cstr(opt: i32, varg_0: Option<std.ffi.CStr>) -> i32 = \"bw_api_setopt_cstr\"")
+    assert wrapped.blood_source.contains("fn mode() -> i32 = \"bw_api_mode_get\"")
+    assert wrapped.blood_source.contains("fn set_mode(value: i32) = \"bw_api_mode_set\"")
+    assert wrapped.blood_source.contains("fn magic() -> i32 = \"bw_api_magic_get\"")
+    assert !wrapped.blood_source.contains("fn set_magic")
+    assert wrapped.blood_source.contains("fn banner() -> Option<std.ffi.Ptr<i8>> = \"bw_api_banner_get\"")
+    assert wrapped.blood_source.contains("fn table() -> Option<std.ffi.Ptr<i32>> = \"bw_api_table_get\"")
+    assert !wrapped.blood_source.contains("fn set_table")
+
+    assert wrapped.wrap_c_source.contains("int32_t bw_api_apply_cb(int32_t _bw_arg0, int32_t (*_bw_arg1)(int32_t))")
+    assert wrapped.wrap_c_source.contains("int32_t bw_api_setopt_long(int32_t _bw_arg0, long _bw_arg1)")
+    assert wrapped.wrap_c_source.contains("int32_t bw_api_setopt_cstr(int32_t _bw_arg0, const char * _bw_arg1)")
+    assert wrapped.wrap_c_source.contains("int32_t bw_api_mode_get(void)")
+    assert wrapped.wrap_c_source.contains("void bw_api_mode_set(int32_t _bw_val)")
+    assert wrapped.wrap_c_source.contains("const int32_t *bw_api_table_get(void)")
+
+    assert wrapped.manifest_snippet.contains("\"bw_*\"")
+    assert wrapped.manifest_snippet.contains("\"native/wrappers.c\"")
+    assert wrapped.manifest_snippet.contains("\"-std=gnu11\"")
+}

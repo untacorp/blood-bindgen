@@ -56,12 +56,25 @@ pub struct ParamDecl {
     pub ty: TypeId
 }
 
+@derive(Copy, Eq, Hash, Show)
+pub enum FnLinkage {
+    Extern
+    StaticInline
+}
+
 pub struct FunctionDecl {
     pub c_symbol: str
     pub ret_ty: TypeId
     pub params: Vec<ParamDecl>
     pub is_variadic: bool
     pub conv: CallingConv
+    pub linkage: FnLinkage = .Extern
+}
+
+pub struct GlobalVarDecl {
+    pub c_symbol: str
+    pub ty: TypeId
+    pub is_const: bool
 }
 
 pub enum ConstantValue {
@@ -76,6 +89,7 @@ pub enum DeclKind {
     Enum(EnumDecl)
     Typedef(TypedefDecl)
     Function(FunctionDecl)
+    GlobalVar(GlobalVarDecl)
     Constant(ConstantValue)
 }
 
