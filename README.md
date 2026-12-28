@@ -1,6 +1,6 @@
 # `blood-bindgen`
 
-ABI-verified C header to Blood (`v0.0.25`) FFI binding generator backed by `libclang`.
+**Pure Blood (`v0.0.25`)** ABI-verified C header to Blood FFI binding generator backed by `libclang` — built natively in Blood with pure (`caps: []`) IR and codegen libraries and zero Python/scripting runtime dependencies.
 
 ## Prerequisites
 
@@ -69,6 +69,8 @@ blood-bindgen path/to/header.h \
 ### Key Options
 
 - `--std <STD>`: C language standard passed identically to `libclang` and `--verify` layout checks (default: `gnu11`).
+- `--pkg-config <PKG>`: Query compiler (`-I`, `-isystem`, `-D`, `-pthread`) and linker (`-l`, `-L`) flags via `$PKG_CONFIG` / `pkg-config` for both parsing/verification and the generated `ffi` manifest (repeatable).
+- `-l <LIB>` / `-L <DIR>`: Add native libraries (`libs`) and library search directories (`ld_flags: ["-L..."]`) directly to the generated manifest `common: Link` block.
 - `-I <DIR>` / `--isystem <DIR>` / `-D <MACRO>` / `--clang-arg <ARG>`: Preprocessor and compiler arguments forwarded consistently to AST parsing and `--verify`.
 - `--target <TRIPLE>`: Forward target triple to Clang AST parsing and `--verify` layout checks (`$BLOOD_CC` overrides the C compiler binary, defaulting to `clang`).
 - `--allow-prefix <PATH>`: Include declarations from headers under `PATH` even when resolved inside system include directories (repeatable).
@@ -101,6 +103,10 @@ Verified on Linux `x86_64` against `blood-bindgen --verify` and `blood check`:
 - Variadic C functions (`...`, `va_list`), `long double`, `_Complex`, SIMD vectors, and callbacks taking target-sized integers (`CSize`, `CLong`, `CULong`) fail closed with structured warnings.
 - Only object-like `#define` numeric, float, and string literals are extracted; function-like macros, multi-token expressions, and macro-generated API declarations (e.g. `fftw3.h`, `pcre2.h`) are not expanded into functions.
 - Generated bindings are raw `extern service` interfaces (`Option<Ptr<T>>`, `Option<MutPtr<T>>`, handles); safe RAII/`linear` wrappers are left to consumer crates.
+
+## Related Projects & Community
+
+- [`DiegoCraft26/blood-bindgen`](https://github.com/DiegoCraft26/blood-bindgen) — A companion Python-based Blood FFI generator, runtime verifier, and binding auditor (`check` command, `--wrap`, `--pkg-config`, and `@ptr` slice ergonomics) that inspired workflow features such as `--pkg-config` manifest integration here as we pursue a 100% Blood-native implementation and reusable Blood packages.
 
 ## License
 

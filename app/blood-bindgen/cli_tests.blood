@@ -43,6 +43,9 @@ test "end-to-end: generates Blood FFI, verifies C11 layout with clang, and execu
             define: [],
             c_std: "gnu11",
             clang_arg: [],
+            pkg_config: [],
+            lib: [],
+            lib_dir: [],
             allow_prefix: [],
             target: .None,
             symbol_glob: [],
@@ -171,6 +174,9 @@ test "cli forwards -std=gnu11, --isystem, and --clang-arg consistently to libcla
             define: [],
             c_std: "gnu11",
             clang_arg: [],
+            pkg_config: [],
+            lib: [],
+            lib_dir: [],
             allow_prefix: [],
             target: .None,
             symbol_glob: [],
@@ -184,5 +190,96 @@ test "cli forwards -std=gnu11, --isystem, and --clang-arg consistently to libcla
         let emitted = std.sys.Fs.read_text(out_blood)?
         assert !emitted.contains("AnonRecord")
         assert emitted.contains("fn posix_box_init(b: Option<std.ffi.MutPtr<PosixBox>>, pair: Option<std.ffi.MutPtr<i32>>) -> i32")
+    }
+}
+
+test "pkg-config token parser splits quoted flags and partitions compiler vs linker args" {
+    let tokens = split_shell_tokens("-I\"/opt/inc dir\" -isystem /usr/include/krb5 -D_REENTRANT -pthread -L/usr/lib/x86_64-linux-gnu -lcurl -Wl,-rpath,/usr/local/lib -Wl,--as-needed")
+    let parsed = parse_pkg_config_tokens(tokens)
+
+    assert parsed.include_dirs == ["/opt/inc dir"]
+    assert parsed.isystem_dirs == ["/usr/include/krb5"]
+    assert parsed.defines == ["_REENTRANT"]
+    assert parsed.lib_dirs == ["/usr/lib/x86_64-linux-gnu"]
+    assert parsed.libs == ["curl"]
+    assert parsed.ld_flags == ["-pthread", "-Wl,-rpath,/usr/local/lib"]
+    assert parsed.extra_clang_args == ["-pthread"]
+}
+
+test "cli manifest emits Link config from -l and -L accepted by blood check" {
+    provide {
+        bindgen.clang.Libclang,
+        std.mem.Arena,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+    } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_manifest_link")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let pkg_dir = std.path.join(dir.path(), "pkg")
+        let src_dir = std.path.join(pkg_dir, "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+
+        let hdr = std.path.join(pkg_dir, "m.h")
+        std.sys.write_text(hdr, "unsigned long zlibVersion(void);\n")?
+
+        let manifest_snippet_path = std.path.join(dir.path(), "ffi.txt")
+        let code = run_with_args(Args {
+            header: hdr,
+            output: .Some(std.path.join(src_dir, "bindings.blood")),
+            manifest: .Some(manifest_snippet_path.clone()),
+            verify_c: .None,
+            verify_blood: .None,
+            verify: false,
+            namespace_name: "m_demo",
+            service_name: "MDemo",
+            strip_prefix: .None,
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            pkg_config: [],
+            lib: ["z", "m"],
+            lib_dir: ["/usr/lib"],
+            allow_prefix: [],
+            target: .None,
+            symbol_glob: ["zlibVersion"],
+            no_macros: false,
+            opaque_unsupported: false,
+            include_system: false,
+            strict: true,
+            quiet: true,
+        })
+        assert code == 0u8
+
+        let snippet = std.sys.Fs.read_text(manifest_snippet_path)?
+        assert snippet.contains("common: Link {")
+        assert snippet.contains("\"z\"")
+        assert snippet.contains("\"-L/usr/lib\"")
+
+        std.sys.write_text(
+            std.path.join(pkg_dir, "package.blood"),
+            "Package {\n    name: \"m_demo\"\n    src: \"src\"\n    caps: []\n    ${snippet}\n}\n",
+        )?
+        let chk = std.sys.command("blood")
+        chk.cwd = pkg_dir
+        chk.args = ["check"]
+        let out = try {
+            std.sys.Process.run(chk)?
+        } catch {
+            std.sys.Nonzero { output } => {
+                std.sys.Stdio.eprintln("blood check rejected manifest:\n${snippet}\n${output.stderr}")
+                assert false
+                return
+            }
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert out.status is .Code(0)
     }
 }

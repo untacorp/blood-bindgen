@@ -683,3 +683,46 @@ test "C union containing target-sized int fails closed or emits opaque padded st
     assert padded.blood_source.contains("raw_bytes: [u8; 8]")
     assert !padded.blood_source.contains("@repr(C, union)")
 }
+
+test "manifest snippet emits deduplicated Link config and filters unsafe lib dirs" {
+    let unit = bindgen.ir.TranslationUnit.new("demo.h")
+    let f = unit.intern_file("demo.h")
+    let origin = bindgen.ir.SourceOrigin { file: f, line: 1, col: 1, is_system_header: false, is_main_file: true }
+    let void_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .Void },
+        layout: .None,
+        c_spelling: "void",
+    })
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("demo_ping"),
+        usr: "c:@F@demo_ping",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "demo_ping",
+            ret_ty: void_ty,
+            params: [],
+            is_variadic: false,
+            conv: bindgen.ir.CallingConv.C,
+        }),
+    }, true)
+
+    let cfg = EmitConfig {
+        manifest_symbol_globs: ["demo_*"],
+        manifest_link: ManifestLinkConfig {
+            libs: ["zstd", "pthread", "zstd"],
+            lib_dirs: ["/usr/lib/x86_64-linux-gnu", "/opt/custom/unsafe", "vendor/lib"],
+            ld_flags: ["-pthread"],
+        },
+    }
+    let bundle = generate(unit, cfg)
+    assert bundle.manifest_snippet.contains("\"demo_*\"")
+    assert bundle.manifest_snippet.contains("common: Link {")
+    assert bundle.manifest_snippet.contains("\"zstd\"")
+    assert bundle.manifest_snippet.contains("\"pthread\"")
+    assert bundle.manifest_snippet.contains("\"-L/usr/lib/x86_64-linux-gnu\"")
+    assert bundle.manifest_snippet.contains("\"-Lvendor/lib\"")
+    assert bundle.manifest_snippet.contains("\"-pthread\"")
+    assert !bundle.manifest_snippet.contains("\"-L/opt/custom/unsafe\"")
+    assert bundle.manifest_snippet.contains("omitted from `ld_flags`")
+}

@@ -133,7 +133,29 @@ pub fn render_blood_source(plan: PlannedUnit) -> str {
     out.finish()
 }
 
-/// Renders the `ffi: Ffi { symbols: [...] }` manifest fragment for `package.blood`.
+priv fn is_blood_allowed_ld_dir(dir: str) -> bool {
+    if dir.len() == 0 {
+        return false
+    }
+    if dir == "/usr/lib" || dir.starts_with("/usr/lib/") {
+        return true
+    }
+    if dir == "/usr/local/lib" || dir.starts_with("/usr/local/lib/") {
+        return true
+    }
+    if dir == "/opt/homebrew/lib" || dir.starts_with("/opt/homebrew/lib/") {
+        return true
+    }
+    !dir.starts_with("/") && !dir.contains("..")
+}
+
+priv fn push_unique_str(mut dst: Vec<str>, mut seen: Set<str>, move val: str) {
+    if val.len() > 0 && seen.insert(val.clone()) {
+        dst.push(move val)
+    }
+}
+
+/// Renders the `ffi: Ffi { symbols: [...], common: Link { ... } }` manifest fragment for `package.blood`.
 pub fn render_manifest_snippet(plan: PlannedUnit) -> str {
     let out = std.text.Builder.with_capacity(512)
     out.push_str("ffi: Ffi {\n")
@@ -148,6 +170,49 @@ pub fn render_manifest_snippet(plan: PlannedUnit) -> str {
         }
     }
     out.push_str("    ]\n")
+
+    let libs: Vec<str> = []
+    let seen_libs = Set.new<str>()
+    for lib in plan.config.manifest_link.libs {
+        push_unique_str(mut libs, mut seen_libs, lib.clone())
+    }
+
+    let ld_flags: Vec<str> = []
+    let seen_ld = Set.new<str>()
+    let skipped_dirs: Vec<str> = []
+    for dir in plan.config.manifest_link.lib_dirs {
+        if is_blood_allowed_ld_dir(dir) {
+            push_unique_str(mut ld_flags, mut seen_ld, "-L${dir}")
+        } else if dir.len() > 0 {
+            skipped_dirs.push(dir.clone())
+        }
+    }
+    for flag in plan.config.manifest_link.ld_flags {
+        push_unique_str(mut ld_flags, mut seen_ld, flag.clone())
+    }
+
+    for sd in skipped_dirs {
+        out.push_str("    // Note: `${sd}` omitted from `ld_flags` (outside Blood's allowed `-L` prefixes)\n")
+    }
+    if libs.len() > 0 || ld_flags.len() > 0 {
+        out.push_str("    common: Link {\n")
+        if libs.len() > 0 {
+            out.push_str("        libs: [\n")
+            for lib in libs {
+                out.push_str("            \"${lib}\",\n")
+            }
+            out.push_str("        ]\n")
+        }
+        if ld_flags.len() > 0 {
+            out.push_str("        ld_flags: [\n")
+            for lf in ld_flags {
+                out.push_str("            \"${lf}\",\n")
+            }
+            out.push_str("        ]\n")
+        }
+        out.push_str("    }\n")
+    }
+
     out.push_str("}\n")
     out.finish()
 }

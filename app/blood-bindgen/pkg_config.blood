@@ -1,0 +1,203 @@
+/// Queries `pkg-config` and partitions compiler preprocessor flags and native linker flags.
+namespace bindgen.cli
+
+pub struct PkgConfigResult {
+    pub include_dirs: Vec<str> = []
+    pub isystem_dirs: Vec<str> = []
+    pub defines: Vec<str> = []
+    pub libs: Vec<str> = []
+    pub lib_dirs: Vec<str> = []
+    pub ld_flags: Vec<str> = []
+    pub extra_clang_args: Vec<str> = []
+}
+
+priv fn push_unique(mut dst: Vec<str>, mut seen: Set<str>, move item: str) {
+    if item.len() > 0 && seen.insert(item.clone()) {
+        dst.push(move item)
+    }
+}
+
+priv fn is_shell_space(c: u32) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+/// Splits shell-quoted `pkg-config` output into unescaped argument tokens.
+pub fn split_shell_tokens(input: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.text.Builder.with_capacity(64)
+    let has_tok = false
+    let in_single = false
+    let in_double = false
+    let escaped = false
+
+    for c in input.chars() {
+        if escaped {
+            let _ = cur.push_scalar(c)
+            has_tok = true
+            escaped = false
+            continue
+        }
+        if !in_single && c == '\\' {
+            escaped = true
+            has_tok = true
+            continue
+        }
+        if !in_double && c == '\'' {
+            in_single = !in_single
+            has_tok = true
+            continue
+        }
+        if !in_single && c == '"' {
+            in_double = !in_double
+            has_tok = true
+            continue
+        }
+        if !in_single && !in_double && is_shell_space(c) {
+            if has_tok {
+                out.push(cur.finish())
+                cur = std.text.Builder.with_capacity(64)
+                has_tok = false
+            }
+            continue
+        }
+        let _ = cur.push_scalar(c)
+        has_tok = true
+    }
+
+    if has_tok {
+        out.push(cur.finish())
+    }
+    out
+}
+
+/// Classifies parsed `pkg-config --cflags --libs` tokens into Clang preprocessor flags and
+/// Blood `Ffi { Link }` entries.
+pub fn parse_pkg_config_tokens(tokens: Vec<str>) -> PkgConfigResult {
+    let include_dirs: Vec<str> = []
+    let isystem_dirs: Vec<str> = []
+    let defines: Vec<str> = []
+    let libs: Vec<str> = []
+    let lib_dirs: Vec<str> = []
+    let ld_flags: Vec<str> = []
+    let extra_clang_args: Vec<str> = []
+
+    let seen_inc = Set.new<str>()
+    let seen_isys = Set.new<str>()
+    let seen_def = Set.new<str>()
+    let seen_lib = Set.new<str>()
+    let seen_ldir = Set.new<str>()
+    let seen_ld = Set.new<str>()
+    let seen_extra = Set.new<str>()
+
+    let n = tokens.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        let tok = tokens[i]
+        if tok == "-I" {
+            if i + 1 < n {
+                push_unique(mut include_dirs, mut seen_inc, tokens[i + 1].clone())
+                continue(i + 2)
+            }
+        } else if tok.starts_with("-I") && tok.len() > 2 {
+            push_unique(mut include_dirs, mut seen_inc, tok[2..tok.len()].clone())
+            continue(i + 1)
+        } else if tok == "-isystem" {
+            if i + 1 < n {
+                push_unique(mut isystem_dirs, mut seen_isys, tokens[i + 1].clone())
+                continue(i + 2)
+            }
+        } else if tok.starts_with("-isystem") && tok.len() > 8 {
+            push_unique(mut isystem_dirs, mut seen_isys, tok[8..tok.len()].clone())
+            continue(i + 1)
+        } else if tok == "-D" {
+            if i + 1 < n {
+                push_unique(mut defines, mut seen_def, tokens[i + 1].clone())
+                continue(i + 2)
+            }
+        } else if tok.starts_with("-D") && tok.len() > 2 {
+            push_unique(mut defines, mut seen_def, tok[2..tok.len()].clone())
+            continue(i + 1)
+        } else if tok == "-l" {
+            if i + 1 < n {
+                push_unique(mut libs, mut seen_lib, tokens[i + 1].clone())
+                continue(i + 2)
+            }
+        } else if tok.starts_with("-l") && tok.len() > 2 {
+            push_unique(mut libs, mut seen_lib, tok[2..tok.len()].clone())
+            continue(i + 1)
+        } else if tok == "-L" {
+            if i + 1 < n {
+                push_unique(mut lib_dirs, mut seen_ldir, tokens[i + 1].clone())
+                continue(i + 2)
+            }
+        } else if tok.starts_with("-L") && tok.len() > 2 {
+            push_unique(mut lib_dirs, mut seen_ldir, tok[2..tok.len()].clone())
+            continue(i + 1)
+        } else if tok == "-pthread" {
+            push_unique(mut extra_clang_args, mut seen_extra, tok.clone())
+            push_unique(mut ld_flags, mut seen_ld, tok.clone())
+            continue(i + 1)
+        } else if tok.starts_with("-Wl,-rpath,") {
+            push_unique(mut ld_flags, mut seen_ld, tok.clone())
+            continue(i + 1)
+        } else if tok.starts_with("-Wl,") {
+            // Linker-only wrapper flags (other than rpath) do not belong in AST parsing.
+            continue(i + 1)
+        } else if tok.len() > 0 {
+            push_unique(mut extra_clang_args, mut seen_extra, tok.clone())
+        }
+        continue(i + 1)
+    }
+
+    PkgConfigResult {
+        include_dirs,
+        isystem_dirs,
+        defines,
+        libs,
+        lib_dirs,
+        ld_flags,
+        extra_clang_args,
+    }
+}
+
+priv fn resolve_pkg_config_bin() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("PKG_CONFIG") is .Some(bin) {
+        if bin.len() > 0 {
+            return bin
+        }
+    }
+    "pkg-config"
+}
+
+/// Executes `$PKG_CONFIG --cflags --libs <packages...>` and parses the resulting flags.
+pub fn query_pkg_config(
+    packages: Vec<str>,
+) -> PkgConfigResult needs { std.sys.Env, std.sys.Process } fails { VerifyFailure } {
+    let args: Vec<str> = ["--cflags", "--libs"]
+    for pkg in packages {
+        if pkg.len() > 0 {
+            args.push(pkg.clone())
+        }
+    }
+
+    let cmd = std.sys.command(resolve_pkg_config_bin())
+    cmd.args = args
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => {
+            let err_text = if output.stderr.trim().len() > 0 {
+                output.stderr.trim().clone()
+            } else {
+                "pkg-config exited with non-zero status"
+            }
+            fail VerifyFailure.CompilerRejected { stderr: err_text }
+        }
+        std.sys.IoError { kind, path } => fail VerifyFailure.ToolIo {
+            message: "failed to run pkg-config (`${path}`): ${kind}",
+        }
+    }
+    parse_pkg_config_tokens(split_shell_tokens(out.stdout))
+}
