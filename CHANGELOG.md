@@ -2,6 +2,15 @@
 
 All notable changes to `blood-bindgen` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- `--pkg-config <PKG>` (using `$PKG_CONFIG` or `pkg-config`) and `-l`/`--lib`, `-L`/`--lib-dir` CLI options to resolve preprocessor/linker flags automatically across Clang, `--verify`, and generated `package.blood` `ffi` snippets.
+- `ManifestLinkConfig` and `common: Link { libs, ld_flags }` generation in `render_manifest_snippet`, enforcing Blood's allowed `-L` whitelist prefixes.
+
+### Changed
+- Modularized pure codegen (`pkg/codegen`) into dedicated `names.blood`, `layout.blood`, `type_map.blood`, and `mapper.blood` files.
+
 ## [0.1.0] - 2026-12-28
 
 ### Added
