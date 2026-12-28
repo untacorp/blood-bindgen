@@ -5,27 +5,33 @@ ABI-verified C header to Blood (`v0.0.25`) FFI binding generator backed by `libc
 ## Prerequisites
 
 - **Blood toolchain:** `0.0.25` (pinned in [`workspace.blood`](workspace.blood))
-- **Platform & C toolchain:** Currently targets Linux (`x86_64`) with **LLVM / `libclang` 22** (`clang`, `libclang-22-dev`)
+- **Platform & C toolchain:** Currently targets Linux (`x86_64`) with **LLVM / `libclang` 22** (`clang`, `libclang-22-dev`).
 
 > [!NOTE]
-> [`pkg/clang/package.blood`](pkg/clang/package.blood) currently configures `-I/usr/lib/llvm-22/include` and `libs: ["clang-22"]` for Linux. Update those fields if linking against another system LLVM installation path.
+> [`pkg/clang/package.blood`](pkg/clang/package.blood) configures `linux: Link` with `-I/usr/lib/llvm-22/include` and `libs: ["clang-22"]` (Blood enforces strict allowed system include/library prefixes in `package.blood`). Update [`pkg/clang/package.blood`](pkg/clang/package.blood) if targeting another LLVM version or platform prefix (e.g., `/usr/local/include` + `/opt/homebrew/lib`).
 
 ## Workspace Architecture
 
 - [`pkg/ir`](pkg/ir/package.blood) (`bindgen.ir`, `caps: []`): Pure flat-arena C ABI intermediate representation with typed ordinal IDs (`TypeId`, `DeclId`, `FileId`), source path interning, USR deduplication, explicit `UnsupportedReason` diagnostics, and structural/cycle/layout invariant validation.
-- [`pkg/codegen`](pkg/codegen/package.blood) (`bindgen.codegen`, `caps: []`): Pure deterministic IR-to-Blood translator with Blood `@repr(C)` layout parity checking, fixed-point skipped-record dependency pruning, external type degradation, C array parameter decay, shared top-level symbol collision avoidance, `Ffi { symbols }` snippet emitter, and dual C11 `_Static_assert` + Blood `size_of`/`align_of` verification harness generator.
-- [`pkg/clang`](pkg/clang/package.blood) (`bindgen.clang`): Isolated `libclang-22` FFI boundary (`shim.c` dynamic cursor collector + `CXString`/token cleanup, `linear` RAII wrappers, `CxTypeKey` memoization, `#define` literal extraction, and `static`/`inline` filtering) producing validated `bindgen.ir.TranslationUnit` values.
+- [`pkg/codegen`](pkg/codegen/package.blood) (`bindgen.codegen`, `caps: []`): Pure deterministic IR-to-Blood translator split across naming (`naming.blood`, `names.blood`), ABI layout checks (`layout.blood`), type conversion (`type_map.blood`), planning (`mapper.blood`), and emitters (`emit_blood.blood`, `emit_verify.blood`).
+- [`pkg/clang`](pkg/clang/package.blood) (`bindgen.clang`): Isolated `libclang` FFI boundary (`shim.c` dynamic cursor collector + `CXString`/token cleanup, `linear` RAII wrappers, `CxTypeKey` memoization, `#define` literal extraction, and `static`/`inline` filtering) producing validated `bindgen.ir.TranslationUnit` values.
 - [`app/blood-bindgen`](app/blood-bindgen/package.blood) (`blood-bindgen`, entry `bindgen.cli.main`): CLI tool (`std.cli`) and C layout cross-verification runner (`$BLOOD_CC` or `clang -fsyntax-only`, sharing `--std`, `--target`, `-I`, `--isystem`, `-D`, and `--clang-arg` with `libclang`).
 
 See [`docs/architecture.md`](docs/architecture.md) for invariants and verified Blood C-ABI rules.
 
-## Build & Verify
+## Build, Verify & Library Usage
 
 ```sh
 blood check
 blood lint
 blood test
 blood build bindgen.cli.main -o ./blood-bindgen
+```
+
+To use the pure IR or codegen packages directly as dependencies in another Blood package:
+
+```sh
+blood pkg add github:untacorp/blood-bindgen@v0.1.0 --path pkg/codegen --name bindgen.codegen
 ```
 
 ## Quick Start
