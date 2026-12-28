@@ -374,3 +374,36 @@ test "libclang parses extern C blocks inside C++ headers and excludes C++ linkag
         assert !saw_cpp_only
     }
 }
+
+test "libclang excludes #undef macros and empty redefinitions while preserving live constants" {
+    provide { Libclang, std.mem.Arena, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_undef")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let header = std.path.join(dir.path(), "undefs.h")
+        let src = "#define KEEP_LIT 99\n#define TEMP_LIT 42\n#define TEMP_EXPR (10 + 2)\n#undef TEMP_LIT\n#undef TEMP_EXPR\n#define REDEF_EMPTY (1 + 5)\n#undef REDEF_EMPTY\n#define REDEF_EMPTY\n"
+        std.sys.write_text(header, src)?
+
+        let unit = translate_header(header, ParseOptions {
+            clang_args: ["-std=gnu11"],
+            skip_function_bodies: true,
+            include_macros: true,
+            probe_macros: true,
+        })?
+
+        let consts = Map.new<str, bindgen.ir.ConstantValue>()
+        for id in unit.top_decls {
+            let d = unit.decls[id.index()]
+            if d.kind is .Constant(cv) {
+                if d.name is .Some(n) {
+                    consts.insert(n.clone(), cv.clone())
+                }
+            }
+        }
+
+        assert consts.lookup("KEEP_LIT") is .Some(.Signed(99))
+        assert consts.lookup("TEMP_LIT") is .None
+        assert consts.lookup("TEMP_EXPR") is .None
+        assert consts.lookup("REDEF_EMPTY") is .None
+    }
+}

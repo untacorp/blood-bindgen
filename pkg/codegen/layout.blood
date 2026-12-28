@@ -210,3 +210,70 @@ priv fn contains_target_sized_int(
     mctx.target_int_cache.insert(ty_id.index(), res)
     res
 }
+
+/// Checks whether a C pointee type can safely map inside a mutable `@ptr mut [...]` slice
+/// in Blood `0.0.25`. Pointers, function pointers, opaque handles, records containing them, and
+/// (when `allow_bool_enum` is false for `@ptr mut Option<[T]>`) booleans/enums are rejected.
+priv fn mut_ptr_slice_unsupported_reason(
+    unit: bindgen.ir.TranslationUnit,
+    ty_id: bindgen.ir.TypeId,
+    mctx: MapperCtx,
+    allow_bool_enum: bool,
+    mut seen_decls: Set<u64>,
+    depth: u64,
+) -> Option<str> {
+    if depth > 16 {
+        return .None
+    }
+    let .Some(node) = unit.get_type_view(ty_id) else { return .None }
+    match node.kind {
+        .Scalar { kind } => {
+            if !allow_bool_enum && (kind is .Bool) {
+                return .Some("`@ptr mut Option<[T]>` cannot contain `bool` elements")
+            }
+            .None
+        }
+        .Pointer { .. } | .FunctionProto { .. } => {
+            .Some("Blood `@ptr mut [T]` cannot contain C pointers or function pointers")
+        }
+        .TypedefRef { underlying, .. } => {
+            mut_ptr_slice_unsupported_reason(unit, underlying, mctx, allow_bool_enum, mut seen_decls, depth + 1)
+        }
+        .Array { elem, .. } | .IncompleteArray { elem, .. } => {
+            mut_ptr_slice_unsupported_reason(unit, elem, mctx, allow_bool_enum, mut seen_decls, depth + 1)
+        }
+        .EnumRef { .. } => {
+            if !allow_bool_enum {
+                return .Some("`@ptr mut Option<[T]>` cannot contain enum tags")
+            }
+            .None
+        }
+        .RecordRef { decl } => {
+            if mctx.opaque_records.contains(decl.index()) || is_opaque_record(unit, decl) || !is_emitted_record(mctx, decl) {
+                return .Some("Blood `@ptr mut [T]` cannot contain opaque handles")
+            }
+            if !seen_decls.insert(decl.index()) {
+                return .None
+            }
+            let found: Option<str> = match unit.get_decl_view(decl) {
+                .Some(d) => match d.kind {
+                    .Record(r) => {
+                        let msg: Option<str> = .None
+                        for f in r.fields {
+                            if mut_ptr_slice_unsupported_reason(unit, f.ty, mctx, true, mut seen_decls, depth + 1) is .Some(err) {
+                                msg = .Some(err)
+                                break
+                            }
+                        }
+                        msg
+                    }
+                    .Enum(_) | .Typedef(_) | .Function(_) | .GlobalVar(_) | .Constant(_) => .None
+                }
+                .None => .None
+            }
+            let _ = seen_decls.remove(decl.index())
+            found
+        }
+        .Unsupported { spelling, .. } => .Some("unsupported element type `${spelling}` in `@ptr mut [T]`")
+    }
+}

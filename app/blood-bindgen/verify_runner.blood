@@ -202,6 +202,7 @@ pub fn run_roundtrip_verify(
     cc_args.push(rt_o_path.clone())
     run_tool_checked(cc, cc_args, .None)?
 
+    let ar_inputs: Vec<str> = ["rcs", rt_a_path, rt_o_path]
     if wrap_c_source.len() > 0 {
         let wrap_c_path = std.path.join(tmp.path(), "wrappers_probe.c")
         let wrap_o_path = std.path.join(tmp.path(), "wrappers_probe.o")
@@ -218,12 +219,13 @@ pub fn run_roundtrip_verify(
         }
         wc_args.push(wrap_c_path)
         wc_args.push("-o")
-        wc_args.push(wrap_o_path)
+        wc_args.push(wrap_o_path.clone())
         run_tool_checked(cc, wc_args, .None)?
+        ar_inputs.push(wrap_o_path)
     }
 
     let ar = resolve_ar_tool()
-    run_tool_checked(ar, ["rcs", rt_a_path, rt_o_path], .None)?
+    run_tool_checked(ar, ar_inputs, .None)?
 
     write_verify_file(std.path.join(pkg_dir, "package.blood"), build_roundtrip_manifest(emitted_symbols))?
     write_verify_file(std.path.join(src_dir, "bindings.blood"), blood_source)?

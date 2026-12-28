@@ -725,3 +725,109 @@ test "check subcommand audits multi-file C bindings, extern C++ headers, strict 
         assert cpp_ok == 0u8
     }
 }
+
+test "end-to-end --verify-roundtrip handles #undef macros and extern C C++ .hpp headers" {
+    provide {
+        bindgen.clang.Libclang,
+        std.mem.Arena,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+    } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_undef_cpp_rt")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        // 1. C header with #undef on both single-literal and multi-token macros
+        let c_hdr = std.path.join(dir.path(), "undef_rt.h")
+        let c_out = std.path.join(dir.path(), "undef_bindings.blood")
+        std.sys.write_text(
+            c_hdr,
+            "#include <stdint.h>\n#define LIVE_CONST 12\n#define TEMP_LIT 42\n#define TEMP_EXPR (10 + 2)\n#undef TEMP_LIT\n#undef TEMP_EXPR\nint32_t live_get(void);\n",
+        )?
+        let c_code = run_with_args(Args {
+            header: c_hdr,
+            output: .Some(c_out.clone()),
+            manifest: .None,
+            verify_c: .None,
+            verify_blood: .None,
+            verify: true,
+            verify_roundtrip: true,
+            namespace_name: "undef_rt",
+            service_name: "UndefApi",
+            strip_prefix: .None,
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            pkg_config: [],
+            lib: [],
+            lib_dir: [],
+            allow_prefix: [],
+            target: .None,
+            symbol_glob: [],
+            slice: [],
+            wrap_c: .None,
+            wrap_prefix: "blood_wrap_",
+            variadic: [],
+            no_macros: false,
+            no_macro_probe: false,
+            opaque_unsupported: false,
+            include_system: false,
+            strict: true,
+            quiet: true,
+        })
+        assert c_code == 0u8
+        let c_emitted = std.sys.Fs.read_text(c_out)?
+        assert c_emitted.contains("pub const LIVE_CONST: i64 = 12")
+        assert !c_emitted.contains("TEMP_LIT")
+        assert !c_emitted.contains("TEMP_EXPR")
+
+        // 2. C++ .hpp header with namespace + extern "C" struct & function + --verify-roundtrip
+        let cpp_hdr = std.path.join(dir.path(), "cpp_rt.hpp")
+        let cpp_out = std.path.join(dir.path(), "cpp_rt.blood")
+        std.sys.write_text(
+            cpp_hdr,
+            "#include <stdint.h>\nnamespace cpp_internal { struct SkipMe { int a; }; int skip_fn(int x); }\nextern \"C\" {\ntypedef struct {\n    uint32_t left;\n    uint64_t right;\n} CppRtPair;\nint32_t cpp_rt_eval(CppRtPair p);\n}\n",
+        )?
+        let cpp_code = run_with_args(Args {
+            header: cpp_hdr,
+            output: .Some(cpp_out.clone()),
+            manifest: .None,
+            verify_c: .None,
+            verify_blood: .None,
+            verify: true,
+            verify_roundtrip: true,
+            namespace_name: "cpp_rt",
+            service_name: "CppRtApi",
+            strip_prefix: .None,
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            pkg_config: [],
+            lib: [],
+            lib_dir: [],
+            allow_prefix: [],
+            target: .None,
+            symbol_glob: [],
+            slice: [],
+            wrap_c: .None,
+            wrap_prefix: "blood_wrap_",
+            variadic: [],
+            no_macros: false,
+            no_macro_probe: false,
+            opaque_unsupported: false,
+            include_system: false,
+            strict: true,
+            quiet: true,
+        })
+        assert cpp_code == 0u8
+        let cpp_emitted = std.sys.Fs.read_text(cpp_out)?
+        assert cpp_emitted.contains("pub struct CppRtPair")
+        assert !cpp_emitted.contains("SkipMe")
+        assert !cpp_emitted.contains("skip_fn")
+    }
+}

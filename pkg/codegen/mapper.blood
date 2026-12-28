@@ -53,6 +53,7 @@ pub struct EmittedRecord {
     pub blood_name: str
     pub c_name: str
     pub c_type_spelling: str
+    pub allow_copy: bool
     pub doc: Option<str>
     pub kind: EmittedRecordKind
 }
@@ -78,6 +79,7 @@ pub struct EmittedTypedef {
     pub decl_id: bindgen.ir.DeclId
     pub blood_name: str
     pub target_blood_ty: str
+    pub allow_copy: bool
     pub doc: Option<str>
 }
 
@@ -329,6 +331,7 @@ priv fn plan_records_phase(
                     blood_name,
                     c_name,
                     c_type_spelling,
+                    allow_copy: true,
                     doc: d.doc.clone(),
                     kind: .OpaqueHandle,
                 })
@@ -350,6 +353,7 @@ priv fn plan_records_phase(
                 }
             }
 
+            let can_copy = layout.size <= 64
             if r.is_packed {
                 if config.opaque_unsupported_structs && layout.size > 0 {
                     records.push(EmittedRecord {
@@ -357,6 +361,7 @@ priv fn plan_records_phase(
                         blood_name,
                         c_name,
                         c_type_spelling,
+                        allow_copy: can_copy,
                         doc: d.doc.clone(),
                         kind: .OpaquePaddedStruct { layout, reason: .PackedLayoutMismatch },
                     })
@@ -384,6 +389,7 @@ priv fn plan_records_phase(
                         blood_name,
                         c_name,
                         c_type_spelling,
+                        allow_copy: can_copy,
                         doc: d.doc.clone(),
                         kind,
                     })
@@ -395,6 +401,7 @@ priv fn plan_records_phase(
                             blood_name,
                             c_name,
                             c_type_spelling,
+                            allow_copy: can_copy,
                             doc: d.doc.clone(),
                             kind: .OpaquePaddedStruct { layout, reason },
                         })
@@ -416,10 +423,93 @@ priv fn plan_records_phase(
             break
         }
     }
+    propagate_record_copy(unit, mctx, mut records)
     for d in move phase_b_diags {
         diagnostics.push(move d)
     }
     records
+}
+
+priv fn type_allows_copy(
+    unit: bindgen.ir.TranslationUnit,
+    ty_id: bindgen.ir.TypeId,
+    mctx: MapperCtx,
+    copy_recs: Set<u64>,
+    in_pointer: bool,
+    depth: u64,
+) -> bool {
+    if depth > 24 {
+        return true
+    }
+    let .Some(node) = unit.get_type_view(ty_id) else { return true }
+    match node.kind {
+        .Scalar { .. } | .EnumRef { .. } | .FunctionProto { .. } | .Unsupported { .. } => true
+        .TypedefRef { underlying, .. } => {
+            type_allows_copy(unit, underlying, mctx, copy_recs, in_pointer, depth + 1)
+        }
+        .Array { elem, .. } | .IncompleteArray { elem, .. } => {
+            type_allows_copy(unit, elem, mctx, copy_recs, in_pointer, depth + 1)
+        }
+        .Pointer { pointee, .. } => {
+            // `T **` maps to `Ptr<u64>` and callbacks map to `CFn`, both always `Copy`.
+            let base = unwrap_typedef_id(unit, pointee, 0)
+            let .Some(bn) = unit.get_type_view(base) else { return true }
+            match bn.kind {
+                .Pointer { .. } | .IncompleteArray { .. } | .FunctionProto { .. } => true
+                .Scalar { .. } | .EnumRef { .. } | .Unsupported { .. } => true
+                .TypedefRef { .. } | .RecordRef { .. } | .Array { .. } => {
+                    type_allows_copy(unit, base, mctx, copy_recs, true, depth + 1)
+                }
+            }
+        }
+        .RecordRef { decl } => {
+            if !is_emitted_record(mctx, decl) || mctx.opaque_records.contains(decl.index()) {
+                return true
+            }
+            copy_recs.contains(decl.index())
+        }
+    }
+}
+
+priv fn propagate_record_copy(
+    unit: bindgen.ir.TranslationUnit,
+    mctx: MapperCtx,
+    mut records: Vec<EmittedRecord>,
+) {
+    let copy_recs = Set.new<u64>()
+    for rec in records {
+        if rec.allow_copy {
+            let _ = copy_recs.insert(rec.decl_id.index())
+        }
+    }
+    loop {
+        let changed = false
+        for rec in records {
+            let didx = rec.decl_id.index()
+            if !copy_recs.contains(didx) {
+                continue
+            }
+            if rec.kind is .OpaqueHandle {
+                continue
+            }
+            let .Some(d) = unit.get_decl_view(rec.decl_id) else { continue }
+            let .Record(r) = d.kind else { continue }
+            for f in r.fields {
+                if !type_allows_copy(unit, f.ty, mctx, copy_recs, false, 0) {
+                    if copy_recs.remove(didx) {
+                        changed = true
+                    }
+                    break
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    for i in 0..records.len() {
+        records[i].allow_copy = copy_recs.contains(records[i].decl_id.index())
+    }
 }
 
 priv struct SliceRule {
@@ -1197,6 +1287,12 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
     )
 
     let records = plan_records_phase(unit, config, names.c_type_spellings, mut mctx, mut diagnostics)
+    let copy_records = Set.new<u64>()
+    for rec in records {
+        if rec.allow_copy {
+            let _ = copy_records.insert(rec.decl_id.index())
+        }
+    }
 
     let typedefs: Vec<EmittedTypedef> = []
     let functions: Vec<EmittedFunction> = []
@@ -1238,10 +1334,20 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
                 match map_type(unit, td.target_ty, .TypedefTarget, mut mctx, 0) {
                     .Ok(mt) => {
                         if mt.blood_ty != blood_name {
+                            let td_copy = match unit.get_type_view(target_base) {
+                                .Some(tb) => match tb.kind {
+                                    .RecordRef { decl: rec_decl } => copy_records.contains(rec_decl.index())
+                                    .EnumRef { .. } => true
+                                    .Scalar { .. } | .Pointer { .. } | .Array { .. } | .IncompleteArray { .. }
+                                    | .TypedefRef { .. } | .FunctionProto { .. } | .Unsupported { .. } => false
+                                }
+                                .None => false
+                            }
                             typedefs.push(EmittedTypedef {
                                 decl_id: id,
                                 blood_name,
                                 target_blood_ty: mt.blood_ty,
+                                allow_copy: td_copy,
                                 doc: d.doc.clone(),
                             })
                         }

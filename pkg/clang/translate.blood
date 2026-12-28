@@ -81,6 +81,9 @@ priv struct TranslateCtx {
     probe_macros: bool
     file_allowed_cache: Map<u64, bool>
     const_decls_by_name: Map<str, bindgen.ir.DeclId>
+    lit_macro_names: Vec<str>
+    lit_macro_seen: Set<str>
+    dead_macros: Set<str>
     macro_cands: Vec<MacroCand>
     macro_cand_index: Map<str, u64>
     overridden_macros: Set<str>
@@ -126,6 +129,9 @@ pub fn translate_header(
         probe_macros: options.include_macros && options.probe_macros,
         file_allowed_cache: Map.new(),
         const_decls_by_name: Map.new(),
+        lit_macro_names: [],
+        lit_macro_seen: Set.new(),
+        dead_macros: Set.new(),
         macro_cands: [],
         macro_cand_index: Map.new(),
         overridden_macros: Set.new(),
@@ -149,9 +155,12 @@ pub fn translate_header(
         let _ = translate_top_decl(child, true, mut ctx)?
     }
 
-    if ctx.probe_macros && ctx.macro_cands.len() > 0 {
+    if ctx.probe_macros && (ctx.macro_cands.len() > 0 || ctx.lit_macro_names.len() > 0) {
         propagate_volatile_macros(mut ctx)
         probe_macro_expressions(idx, header_path, options, mut ctx)?
+    }
+    if ctx.dead_macros.len() > 0 {
+        prune_dead_macros(mut ctx)
     }
 
     ctx.unit.validate()?
@@ -937,6 +946,10 @@ priv fn translate_macro_definition(
                 let origin = cursor_origin(c, mut ctx)
                 let usr = cursor_usr_or_fallback(c, origin, name)
                 let _ = ctx.overridden_macros.remove(name)
+                let _ = ctx.dead_macros.remove(name)
+                if ctx.probe_macros && is_top_level && ctx.lit_macro_seen.insert(name.clone()) {
+                    ctx.lit_macro_names.push(name.clone())
+                }
                 return .Some(upsert_constant_value(name, move usr, origin, move val, is_top_level, mut ctx))
             }
         }
@@ -945,13 +958,22 @@ priv fn translate_macro_definition(
     }
 
     if !is_top_level || !ctx.probe_macros {
+        let _ = ctx.overridden_macros.remove(name)
+        if ctx.const_decls_by_name.contains(name) {
+            let _ = ctx.dead_macros.insert(name)
+        }
         return .None
     }
     if Libclang.macro_is_expr_candidate(ctx.tu_raw, c) == 0 {
+        let _ = ctx.overridden_macros.remove(name)
+        if ctx.const_decls_by_name.contains(name) {
+            let _ = ctx.dead_macros.insert(name)
+        }
         return .None
     }
     let origin = cursor_origin(c, mut ctx)
     let usr = cursor_usr_or_fallback(c, origin, name)
+    let _ = ctx.dead_macros.remove(name)
     let _ = ctx.overridden_macros.insert(name.clone())
     if ctx.macro_cand_index.lookup(name) is .Some(existing_idx) {
         ctx.macro_cands[existing_idx] = MacroCand { name: name.clone(), usr, origin }
@@ -1184,6 +1206,85 @@ priv fn probe_macro_range(
     probe_macro_range(idx, include_target, virtual_path, probe_args, mid, end, mut ctx)?
 }
 
+priv fn prune_dead_macros(mut ctx: TranslateCtx) {
+    let kept: Vec<bindgen.ir.DeclId> = []
+    for id in ctx.unit.top_decls {
+        let drop = match ctx.unit.get_decl_view(id) {
+            .Some(d) => match d.kind {
+                .Constant(_) => if d.name is .Some(n) { ctx.dead_macros.contains(n) } else { false }
+                .Record(_) | .Enum(_) | .Typedef(_) | .Function(_) | .GlobalVar(_) => false
+            }
+            .None => false
+        }
+        if !drop {
+            kept.push(id)
+        }
+    }
+    ctx.unit.top_decls = kept
+}
+
+priv fn parse_live_index(spelling: str) -> Option<u64> {
+    if !spelling.starts_with("__bg_live_") {
+        return .None
+    }
+    let digits = spelling[10..spelling.len()]
+    if digits.len() == 0 {
+        return .None
+    }
+    let v = std.num.parse_u64(digits) catch {
+        std.Malformed | std.Overflow => return .None
+    }
+    .Some(v)
+}
+
+priv fn probe_literal_macro_liveness(
+    idx: Index,
+    include_target: str,
+    virtual_path: str,
+    probe_args: Vec<str>,
+    mut ctx: TranslateCtx,
+) needs { Libclang, std.mem.Arena } fails { Error } {
+    if ctx.lit_macro_names.len() == 0 {
+        return
+    }
+    let src = std.text.Builder.with_capacity(256 + ctx.lit_macro_names.len() * 64)
+    src.push_str("#include \"${include_target}\"\n")
+    src.push_str("#ifndef __BLOOD_BINDGEN_LIVE_DONE\n")
+    src.push_str("#define __BLOOD_BINDGEN_LIVE_DONE 1\n")
+    for i in 0..ctx.lit_macro_names.len() {
+        let mname = ctx.lit_macro_names[i]
+        src.push_str("#ifdef ${mname}\n")
+        src.push_str("static const int __bg_live_${i} = 1;\n")
+        src.push_str("#endif\n")
+    }
+    src.push_str("#endif\n")
+    let tu_opt = TranslationUnit.open_unsaved_probe(idx, virtual_path, src.finish(), probe_args)?
+    let .Some(tu) = tu_opt else { return }
+    defer tu.close()
+
+    let root = tu.root_cursor()
+    let children = CursorList.collect_children(root)?
+    defer children.close()
+
+    let alive = Set.new<u64>()
+    for i in 0..children.len() {
+        let ch = children.get(i)
+        if ch.kind != CX_CURSOR_VAR_DECL {
+            continue
+        }
+        let sp = cx_string_to_str(Libclang.get_cursor_spelling(ch))
+        if parse_live_index(sp) is .Some(lidx) {
+            let _ = alive.insert(lidx)
+        }
+    }
+    for i in 0..ctx.lit_macro_names.len() {
+        let mname = ctx.lit_macro_names[i]
+        if !ctx.overridden_macros.contains(mname) && !alive.contains(i) {
+            let _ = ctx.dead_macros.insert(mname.clone())
+        }
+    }
+}
+
 priv fn probe_macro_expressions(
     idx: Index,
     header_path: str,
@@ -1194,15 +1295,24 @@ priv fn probe_macro_expressions(
     let include_target = escape_c_include_literal(pair.0)
     let virtual_path = pair.1
     let probe_args = build_probe_clang_args(options.clang_args)
-    probe_macro_range(
-        idx,
-        include_target,
-        virtual_path,
-        probe_args,
-        0,
-        ctx.macro_cands.len(),
-        mut ctx,
-    )?
+    if ctx.lit_macro_names.len() > 0 {
+        let liveness_args: Vec<str> = []
+        for a in probe_args {
+            liveness_args.push(a.clone())
+        }
+        probe_literal_macro_liveness(idx, include_target, virtual_path, liveness_args, mut ctx)?
+    }
+    if ctx.macro_cands.len() > 0 {
+        probe_macro_range(
+            idx,
+            include_target,
+            virtual_path,
+            probe_args,
+            0,
+            ctx.macro_cands.len(),
+            mut ctx,
+        )?
+    }
 }
 
 /// Parses a single C numeric or plain string literal token into a `ConstantValue`.
