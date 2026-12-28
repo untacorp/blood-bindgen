@@ -279,19 +279,80 @@ priv fn tokenize_blood(source: str) -> Vec<BloodToken> {
             continue
         }
 
-        if b == 'r' && i + 2 < n && source.byte(i + 1) == '#' && is_lex_ident_start(source.byte(i + 2)) {
+        if b == 'r' && i + 1 < n && source.byte(i + 1) == '#' {
+            let h: u64 = 0
+            while i + 1 + h < n && source.byte(i + 1 + h) == '#' {
+                h += 1
+            }
+            if i + 1 + h < n && source.byte(i + 1 + h) == '"' {
+                let str_line = line
+                i += 2 + h
+                let start = i
+                while i < n {
+                    let sb = source.byte(i)
+                    if sb == '"' {
+                        let matched: u64 = 0
+                        while matched < h && i + 1 + matched < n && source.byte(i + 1 + matched) == '#' {
+                            matched += 1
+                        }
+                        if matched == h {
+                            let decoded = source[start..i].clone()
+                            i += 1 + h
+                            toks.push(BloodToken { kind: .Str, text: decoded, ident_un_escaped: "", line: str_line })
+                            break
+                        }
+                    }
+                    if sb == '\n' {
+                        line += 1
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if h == 1 && i + 2 < n && is_lex_ident_start(source.byte(i + 2)) {
+                let start = i
+                i += 2
+                let id_start = i
+                while i < n && is_lex_ident_cont(source.byte(i)) {
+                    i += 1
+                }
+                toks.push(BloodToken {
+                    kind: .RawIdent,
+                    text: source[start..i].clone(),
+                    ident_un_escaped: source[id_start..i].clone(),
+                    line,
+                })
+                continue
+            }
+        }
+
+        if b == '"' && i + 2 < n && source.byte(i + 1) == '"' && source.byte(i + 2) == '"' {
+            let str_line = line
+            i += 3
             let start = i
-            i += 2
-            let id_start = i
-            while i < n && is_lex_ident_cont(source.byte(i)) {
+            while i < n {
+                if source.byte(i) == '"' && i + 2 < n && source.byte(i + 1) == '"' && source.byte(i + 2) == '"' {
+                    break
+                }
+                if source.byte(i) == '\\' && i + 1 < n {
+                    if source.byte(i + 1) == '\n' {
+                        line += 1
+                    }
+                    i += 2
+                    continue
+                }
+                if source.byte(i) == '\n' {
+                    line += 1
+                }
                 i += 1
             }
-            toks.push(BloodToken {
-                kind: .RawIdent,
-                text: source[start..i].clone(),
-                ident_un_escaped: source[id_start..i].clone(),
-                line,
-            })
+            let decoded = unescape_blood_str(source[start..i])
+            if i + 2 < n {
+                i += 3
+            } else {
+                i = n
+            }
+            toks.push(BloodToken { kind: .Str, text: decoded, ident_un_escaped: "", line: str_line })
             continue
         }
 
@@ -843,6 +904,29 @@ priv fn BloodParser.parse_struct_decl(
                         ty: fty,
                         line: ftok.line,
                     })
+                    if p.is_punct("=") {
+                        let _ = p.advance()
+                        while !p.is_eof() && !p.is_punct("}") {
+                            if p.is_punct(",") || p.is_punct(";") {
+                                let _ = p.advance()
+                                break
+                            }
+                            if p.is_punct("(") {
+                                p.skip_balanced("(", ")")
+                            } else if p.is_punct("{") {
+                                p.skip_balanced("{", "}")
+                            } else if p.is_punct("[") {
+                                p.skip_balanced("[", "]")
+                            } else if p.is_punct("@") || p.is_kw("pub") || p.is_kw("priv") {
+                                break
+                            } else if (p.peek().kind is .Ident | .RawIdent) && (p.peek_at(1).kind is .Punct) && p.peek_at(1).text == ":" {
+                                break
+                            } else {
+                                let _ = p.advance()
+                            }
+                        }
+                        continue
+                    }
                     if p.is_punct(",") || p.is_punct(";") {
                         let _ = p.advance()
                     }
@@ -1013,6 +1097,21 @@ priv fn BloodParser.parse_extern_service(mut p: BloodParser, line: u64) -> Blood
 
 priv fn BloodParser.skip_top_item(mut p: BloodParser) {
     while !p.is_eof() {
+        if p.is_kw("needs") || p.is_kw("fails") || p.is_kw("requires") || p.is_kw("ensures") {
+            let _ = p.advance()
+            if p.is_punct("{") {
+                p.skip_balanced("{", "}")
+            }
+            continue
+        }
+        if p.is_punct("(") {
+            p.skip_balanced("(", ")")
+            continue
+        }
+        if p.is_punct("[") {
+            p.skip_balanced("[", "]")
+            continue
+        }
         if p.is_punct("{") {
             p.skip_balanced("{", "}")
             return

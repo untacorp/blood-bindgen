@@ -1,0 +1,31 @@
+/// Auto-generated Blood ABI layout verification tests.
+namespace png_demo
+
+test "generated ABI layouts match C" {
+    assert std.mem.size_of<png_struct_def>() == 8
+    assert std.mem.align_of<png_struct_def>() == 8
+    assert std.mem.size_of<png_info_def>() == 8
+    assert std.mem.align_of<png_info_def>() == 8
+    assert std.mem.size_of<png_color_struct>() == 3
+    assert std.mem.align_of<png_color_struct>() == 1
+    assert std.mem.size_of<png_color_16_struct>() == 10
+    assert std.mem.align_of<png_color_16_struct>() == 2
+    assert std.mem.size_of<png_color_8_struct>() == 5
+    assert std.mem.align_of<png_color_8_struct>() == 1
+    assert std.mem.size_of<png_sPLT_entry_struct>() == 10
+    assert std.mem.align_of<png_sPLT_entry_struct>() == 2
+    assert std.mem.size_of<png_sPLT_struct>() == 32
+    assert std.mem.align_of<png_sPLT_struct>() == 8
+    assert std.mem.size_of<png_text_struct>() == 56
+    assert std.mem.align_of<png_text_struct>() == 8
+    assert std.mem.size_of<png_time_struct>() == 8
+    assert std.mem.align_of<png_time_struct>() == 2
+    assert std.mem.size_of<png_unknown_chunk_t>() == 32
+    assert std.mem.align_of<png_unknown_chunk_t>() == 8
+    assert std.mem.size_of<png_row_info_struct>() == 24
+    assert std.mem.align_of<png_row_info_struct>() == 8
+    assert std.mem.size_of<png_control>() == 8
+    assert std.mem.align_of<png_control>() == 8
+    assert std.mem.size_of<png_image>() == 104
+    assert std.mem.align_of<png_image>() == 8
+}

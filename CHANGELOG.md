@@ -5,6 +5,7 @@ All notable changes to `blood-bindgen` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Nine new verified FFI examples under `examples/` alongside `c_vec` and `zstd`: [`lz4`](examples/lz4/README.md), [`zlib`](examples/zlib/README.md), [`sqlite`](examples/sqlite/README.md), [`expat`](examples/expat/README.md), [`png`](examples/png/README.md), [`cairo`](examples/cairo/README.md), [`libuv`](examples/libuv/README.md), [`curl`](examples/curl/README.md), and [`cpp_extern_c`](examples/cpp_extern_c/README.md), all audited with `blood-bindgen check --strict` and verified in CI.
 - `blood-bindgen check <HEADER> <BINDINGS...>` subcommand (plus explicit `generate` alias preserving default `<HEADER>` invocation), powered by pure (`caps: []`) [`blood_parse.blood`](pkg/codegen/blood_parse.blood) and [`audit.blood`](pkg/codegen/audit.blood), auditing multi-file `.blood` FFI declarations against C or `extern "C"` C++ headers (`--format text|json`, `--allow-missing-symbols`, `--strict` exit code `2` on warnings, `1` on errors).
 - `extern "C"` linkage block traversal (`CXCursor_LinkageSpec` via `blood_clang_linkage_is_c` in [`shim.c`](pkg/clang/shim.c) and [`translate.blood`](pkg/clang/translate.blood)) with automatic `-x c++ -std=c++17` default detection for `.hpp`/`.hh`/`.hxx`/`.cpp`/`.cc`/`.cxx` headers while excluding C++-linkage declarations.
 - Multi-token `#define` constant expression probing (`--no-macro-probe` to disable) via in-memory `libclang` `CXUnsavedFile` virtual translation units and `clang_Cursor_Evaluate`, resolving arithmetic/bitmask/shift constants (`ZSTD_CONTENTSIZE_ERROR`, `SQLITE_ERROR_MISSING_COLLSEQ`), enum aliases (`CURLOPT_ENCODING`), concatenated string macros (`ZSTD_VERSION_STRING`), and float expressions while filtering non-constant/runtime/location-dependent macros (`__LINE__`/`__FILE__`, `NaN`/`Inf`, `__int128`, wide/NUL-embedded strings).
@@ -19,6 +20,13 @@ All notable changes to `blood-bindgen` are documented in this file.
 
 ### Changed
 - Modularized pure codegen (`pkg/codegen`) into dedicated `names.blood`, `layout.blood`, `type_map.blood`, and `mapper.blood` files.
+
+### Fixed
+- Pruned `#undef`-ed and empty `#define` macro names from macro probing and `roundtrip_probe.c` compilation in [`translate.blood`](pkg/clang/translate.blood).
+- Wrapped `--verify-roundtrip` / wrapper symbols in `extern "C"` under `__cplusplus`, aliased `_Static_assert` for C++ headers, and archived compiled wrapper objects into `libbg_roundtrip.a` across [`emit_verify.blood`](pkg/codegen/emit_verify.blood), [`emit_wrap.blood`](pkg/codegen/emit_wrap.blood), and [`verify_runner.blood`](app/blood-bindgen/verify_runner.blood).
+- Rejected invalid `--slice` `@ptr mut [...]` bindings on pointer, opaque-handle, or pointer-containing struct elements in [`layout.blood`](pkg/codegen/layout.blood) and [`type_map.blood`](pkg/codegen/type_map.blood), matching Blood `0.0.25` compiler rules.
+- Added fixed-point `@derive(Copy)` propagation (`propagate_record_copy` in [`mapper.blood`](pkg/codegen/mapper.blood)), omitting `Copy` on structs `> 64` bytes and any structs/typedefs referencing non-`Copy` types.
+- Fixed [`blood_parse.blood`](pkg/codegen/blood_parse.blood) handling of multiline `"""..."""` strings, `r#"..."#` raw strings, struct field defaults, and `needs`/`fails`/`requires`/`ensures` clauses; updated [`audit.blood`](pkg/codegen/audit.blood) for `@ptr mut Option<[bool|Enum]>`, opaque handle `mut Option<H>` out-params, `@ptr [u8]` strings, `@repr(transparent)` typedef wrappers, erased `Ptr<()>` on external records, shadowed enum constants, anonymous `Anon_*` records, `--opaque-unsupported` C unions, and transitive sub-header dependency records (`TranslationUnit.decl_id`).
 
 ## [0.1.0] - 2026-12-28
 

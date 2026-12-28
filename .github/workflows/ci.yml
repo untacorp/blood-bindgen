@@ -19,7 +19,8 @@ jobs:
       - name: Install Clang, libclang 22, and example C dev headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl lsb-release software-properties-common gnupg clang libzstd-dev
+          sudo apt-get install -y curl lsb-release software-properties-common gnupg pkg-config clang \
+            libzstd-dev liblz4-dev zlib1g-dev libsqlite3-dev libexpat1-dev libpng-dev libcairo2-dev libuv1-dev libcurl4-openssl-dev
           curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
           sudo /tmp/llvm.sh 22
@@ -40,7 +41,47 @@ jobs:
           blood build bindgen.cli.main -o ./blood-bindgen
           ./blood-bindgen --version
 
-      - name: Verify standalone c_vec and zstd examples
+      - name: Verify all 11 standalone examples
         run: |
-          (cd examples/c_vec && blood check && blood lint && blood test && blood run)
-          (cd examples/zstd && blood check && blood lint && blood test && blood run)
+          set -euo pipefail
+          for ex in c_vec zstd lz4 zlib sqlite expat png cairo libuv curl cpp_extern_c; do
+            echo "=== Verifying example: $ex ==="
+            (cd "examples/$ex" && blood check && blood lint && blood test && blood run)
+          done
+
+      - name: Audit repo-owned examples and verify live system-header roundtrip + strict check
+        run: |
+          set -euo pipefail
+          ./blood-bindgen check examples/c_vec/native/c_vec.h examples/c_vec/src/bindings.blood --strict
+          ./blood-bindgen check examples/cpp_extern_c/native/ring.hpp examples/cpp_extern_c/src/bindings.blood --strict
+
+          mkdir -p /tmp/ci_audit
+          trap 'rm -rf /tmp/ci_audit' EXIT
+
+          ./blood-bindgen /usr/include/zstd.h --pkg-config libzstd --opaque-unsupported --namespace zstd_demo --service Zstd --symbol-glob "ZSTD_*" --slice "ZSTD_compress.dst" --slice "ZSTD_compress.src" --slice "ZSTD_decompress.dst" --slice "ZSTD_decompress.src" --slice "ZSTD_getFrameContentSize.src" --verify-roundtrip -o /tmp/ci_audit/zstd.blood
+          ./blood-bindgen check /usr/include/zstd.h /tmp/ci_audit/zstd.blood --pkg-config libzstd --strict
+
+          ./blood-bindgen /usr/include/lz4.h --pkg-config liblz4 --namespace lz4_demo --service Lz4 --symbol-glob "LZ4_*" --slice "LZ4_compress_default.src" --slice "LZ4_compress_default.dst" --slice "LZ4_decompress_safe.src" --slice "LZ4_decompress_safe.dst" --verify-roundtrip -o /tmp/ci_audit/lz4.blood
+          ./blood-bindgen check /usr/include/lz4.h /tmp/ci_audit/lz4.blood --pkg-config liblz4 --strict
+
+          ./blood-bindgen /usr/include/zlib.h --pkg-config zlib --opaque-unsupported --namespace zlib_demo --service Zlib --symbol-glob "zlib*" --symbol-glob "adler*" --symbol-glob "compress*" --symbol-glob "crc*" --symbol-glob "deflate*" --symbol-glob "get_crc_table" --symbol-glob "gz*" --symbol-glob "inflate*" --symbol-glob "uncompress*" --symbol-glob "z*" --slice "compress2.dest" --slice "compress2.destLen" --slice "compress2.source" --slice "uncompress.dest" --slice "uncompress.destLen" --slice "uncompress.source" --slice "crc32.buf" --verify-roundtrip -o /tmp/ci_audit/zlib.blood
+          ./blood-bindgen check /usr/include/zlib.h /tmp/ci_audit/zlib.blood --pkg-config zlib --strict
+
+          ./blood-bindgen /usr/include/sqlite3.h --pkg-config sqlite3 --opaque-unsupported --namespace sqlite_demo --service Sqlite --symbol-glob "sqlite3_*" --verify-roundtrip -o /tmp/ci_audit/sqlite.blood
+          ./blood-bindgen check /usr/include/sqlite3.h /tmp/ci_audit/sqlite.blood --pkg-config sqlite3 --strict
+
+          ./blood-bindgen /usr/include/expat.h --pkg-config expat --opaque-unsupported --namespace expat_demo --service Expat --symbol-glob "XML_*" --slice "XML_Parse.s" --verify-roundtrip -o /tmp/ci_audit/expat.blood
+          ./blood-bindgen check /usr/include/expat.h /tmp/ci_audit/expat.blood --pkg-config expat --strict
+
+          ./blood-bindgen /usr/include/png.h --pkg-config libpng --opaque-unsupported --namespace png_demo --service Png --symbol-glob "png_*" --slice "png_sig_cmp.sig" --slice "png_image_begin_read_from_memory.memory" --slice "png_image_finish_read.buffer" --slice "png_image_write_to_memory.memory" --slice "png_image_write_to_memory.memory_bytes" --slice "png_image_write_to_memory.buffer" --verify-roundtrip -o /tmp/ci_audit/png.blood
+          ./blood-bindgen check /usr/include/png.h /tmp/ci_audit/png.blood --pkg-config libpng --strict
+
+          ./blood-bindgen /usr/include/cairo/cairo.h --pkg-config cairo --allow-prefix /usr/include/cairo --opaque-unsupported --namespace cairo_demo --service Cairo --symbol-glob "cairo_*" --verify-roundtrip -o /tmp/ci_audit/cairo.blood
+          ./blood-bindgen check /usr/include/cairo/cairo.h /tmp/ci_audit/cairo.blood --pkg-config cairo --allow-prefix /usr/include/cairo --strict
+
+          ./blood-bindgen /usr/include/uv.h --pkg-config libuv --allow-prefix /usr/include/uv --opaque-unsupported --namespace libuv_demo --service Libuv --symbol-glob "uv_*" --verify-roundtrip -o /tmp/ci_audit/libuv.blood
+          ./blood-bindgen check /usr/include/uv.h /tmp/ci_audit/libuv.blood --pkg-config libuv --strict
+
+          CURL_INC="$(pkg-config --variable=includedir libcurl)/curl"
+          ./blood-bindgen "$CURL_INC/curl.h" --pkg-config libcurl --allow-prefix "$CURL_INC" --opaque-unsupported --namespace curl_demo --service Curl --symbol-glob "curl_*" --wrap-c /tmp/ci_audit/curl_wrappers.c --variadic "curl_easy_setopt=long" --variadic "curl_easy_setopt=cstr" --verify-roundtrip -o /tmp/ci_audit/curl.blood
+          ./blood-bindgen check "$CURL_INC/curl.h" /tmp/ci_audit/curl.blood --pkg-config libcurl --allow-missing-symbols --strict

@@ -1,0 +1,11 @@
+/// Auto-generated Blood ABI layout verification tests.
+namespace cpp_extern_c_demo
+
+test "generated ABI layouts match C" {
+    assert std.mem.size_of<RingStatus>() == 4
+    assert std.mem.align_of<RingStatus>() == 4
+    assert std.mem.size_of<RingSummary>() == 16
+    assert std.mem.align_of<RingSummary>() == 8
+    assert std.mem.size_of<RingCtx>() == 8
+    assert std.mem.align_of<RingCtx>() == 8
+}

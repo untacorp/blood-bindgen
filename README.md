@@ -36,10 +36,21 @@ blood pkg add github:untacorp/blood-bindgen@v0.1.0 --path pkg/codegen --name bin
 
 ## Quick Start
 
-Two complete examples are included under `examples/`:
+Eleven complete, verified examples are included under `examples/`:
 
-- [`examples/c_vec`](examples/c_vec/README.md): Self-contained C library calling into Blood callbacks and structs.
-- [`examples/zstd`](examples/zstd/README.md): System `libzstd` compression/decompression roundtrip via `--pkg-config libzstd` and `--slice` (`@ptr` slices) with **zero `std.Unsafe`**.
+| Example | Library / Feature Demonstrated | `std.Unsafe` |
+|---|---|---|
+| [`examples/c_vec`](examples/c_vec/README.md) | Self-contained C library with Blood callbacks and `@repr(C)` structs | — |
+| [`examples/zstd`](examples/zstd/README.md) | System `libzstd` compression roundtrip via `--pkg-config` and `--slice` | None |
+| [`examples/lz4`](examples/lz4/README.md) | System `liblz4` fast block compression roundtrip via `--slice` | None |
+| [`examples/zlib`](examples/zlib/README.md) | System `zlib` `compress2`/`uncompress`/`crc32` with mutable `@ptr` out-params | None |
+| [`examples/sqlite`](examples/sqlite/README.md) | System `libsqlite3` in-memory SQL, prepared statements, and `sqlite3_exec` callbacks | Uses `std.Unsafe` |
+| [`examples/expat`](examples/expat/README.md) | System `libexpat` streaming XML parser with callbacks and value-returned `@repr(C)` version struct | None |
+| [`examples/png`](examples/png/README.md) | System `libpng` RGBA image encode/decode in memory via `--slice` buffers | Uses `std.Unsafe` |
+| [`examples/cairo`](examples/cairo/README.md) | System `libcairo` `ARGB32` vector rendering and PNG reload verification | None |
+| [`examples/libuv`](examples/libuv/README.md) | System `libuv` event loop + repeating timer callbacks + clean shutdown | Uses `std.Unsafe` |
+| [`examples/curl`](examples/curl/README.md) | System `libcurl` `--wrap-c` + `--variadic` specializations and URL parser API | Uses `std.Unsafe` |
+| [`examples/cpp_extern_c`](examples/cpp_extern_c/README.md) | C++17 header with private `namespace` + `extern "C"` ABI verified via `--verify-roundtrip` | None |
 
 ```sh
 ./blood-bindgen examples/c_vec/native/c_vec.h \
@@ -51,8 +62,8 @@ Two complete examples are included under `examples/`:
   --strip-prefix cvec_ \
   --symbol-glob "cvec_*"
 
-(cd examples/c_vec && blood check && blood test && blood run)
-(cd examples/zstd && blood check && blood test && blood run)
+(cd examples/c_vec && blood check && blood lint && blood test && blood run)
+(cd examples/zstd && blood check && blood lint && blood test && blood run)
 ```
 
 ## Usage & Options

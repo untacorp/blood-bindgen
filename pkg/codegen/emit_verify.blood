@@ -43,7 +43,7 @@ pub fn render_verify_c(plan: PlannedUnit) -> str {
     if plan.config.c_header_include.len() > 0 {
         out.push_str("#include \"${plan.config.c_header_include}\"\n")
     }
-    out.push_str("\n")
+    out.push_str("\n#ifdef __cplusplus\n#ifndef _Static_assert\n#define _Static_assert static_assert\n#endif\n#endif\n\n")
 
     for e in plan.enums {
         if e.layout is .Some(l) && e.c_type_spelling.len() > 0 {
@@ -665,7 +665,7 @@ pub fn render_roundtrip_bundle(plan: PlannedUnit) -> RoundtripBundle {
     if plan.config.c_header_include.len() > 0 {
         c_out.push_str("#include \"${plan.config.c_header_include}\"\n")
     }
-    c_out.push_str("\n")
+    c_out.push_str("\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
     c_out.push_str("int32_t __bg_rt_call_cb(int32_t (*cb)(int32_t, int32_t), int32_t a, int32_t b) {\n")
     c_out.push_str("    return cb ? cb(a, b) : 0;\n")
     c_out.push_str("}\n\n")
@@ -727,6 +727,7 @@ pub fn render_roundtrip_bundle(plan: PlannedUnit) -> RoundtripBundle {
             }
         }
     }
+    c_out.push_str("#ifdef __cplusplus\n}\n#endif\n\n")
 
     // Build `roundtrip_tests.blood`
     let b_out = std.text.Builder.with_capacity(4096)

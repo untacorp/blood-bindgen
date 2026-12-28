@@ -387,6 +387,13 @@ priv fn map_slice_pointee(
     if qual.is_const {
         .Ok(MappedType { blood_ty: "Option<[${elem_ty}]>", passing: .PtrBorrow })
     } else {
+        let seen_s = Set.new<u64>()
+        if mut_ptr_slice_unsupported_reason(unit, elem_id, mctx, true, mut seen_s, 0) is .Some(reason) {
+            return .Unsupported {
+                reason: .UnresolvedType,
+                detail: "${reason} (element `${elem_ty}`)",
+            }
+        }
         .Ok(MappedType { blood_ty: "[${elem_ty}]", passing: .PtrMut })
     }
 }

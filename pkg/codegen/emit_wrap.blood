@@ -314,7 +314,7 @@ pub fn render_wrap_c(
     if plan.config.c_header_include.len() > 0 {
         out.push_str("#include \"${plan.config.c_header_include}\"\n")
     }
-    out.push_str("\n")
+    out.push_str("\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
 
     for w in plan.wrappers {
         match w.kind {
@@ -385,7 +385,7 @@ pub fn render_wrap_c(
         }
     }
 
-    out.push_str("#if defined(__clang__)\n")
+    out.push_str("#ifdef __cplusplus\n}\n#endif\n\n#if defined(__clang__)\n")
     out.push_str("#pragma clang diagnostic pop\n")
     out.push_str("#elif defined(__GNUC__)\n")
     out.push_str("#pragma GCC diagnostic pop\n")

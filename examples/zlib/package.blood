@@ -1,0 +1,28 @@
+Package {
+    name: "zlib_demo"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    src: "src"
+    entry: "zlib_demo.main"
+    caps: [.Stdio]
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "zlib*",
+            "adler*",
+            "compress*",
+            "crc*",
+            "deflate*",
+            "get_crc_table",
+            "gz*",
+            "inflate*",
+            "uncompress*",
+            "z*",
+        ]
+        common: Link {
+            libs: [
+                "z",
+            ]
+        }
+    }
+}

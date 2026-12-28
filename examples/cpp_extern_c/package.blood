@@ -1,0 +1,26 @@
+Package {
+    name: "cpp_extern_c_demo"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    src: "src"
+    entry: "cpp_extern_c_demo.main"
+    caps: [.Stdio]
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "ring_*",
+        ]
+        common: Link {
+            c_sources: [
+                "native/ring.cpp",
+            ]
+            c_flags: [
+                "-std=c++17",
+                "-Inative",
+            ]
+            libs: [
+                "stdc++",
+            ]
+        }
+    }
+}

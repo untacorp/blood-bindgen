@@ -1,0 +1,21 @@
+namespace lz4_demo
+
+test "lz4 roundtrips text and fails closed on truncated buffers" {
+    provide { Lz4 } {
+        let msg = "blood-bindgen + liblz4 verification payload! blood-bindgen + liblz4 verification payload!"
+        let out = roundtrip_lz4(msg)
+        let txt = std.text.from_utf8(out)?
+        assert txt == msg
+
+        let tiny: Vec<u8> = Vec.filled(2, 0u8)
+        let comp_fail = Lz4.LZ4_compress_default(.Some(msg), mut tiny, msg.len().to_i32(), 2)
+        assert comp_fail == 0
+
+        let garbage: [u8] = [0xFFu8, 0xFEu8, 0x01u8, 0x02u8]
+        let dst: Vec<u8> = Vec.filled(16, 0u8)
+        let dec_fail = Lz4.LZ4_decompress_safe(.Some(garbage), mut dst, 4, 16)
+        assert dec_fail < 0
+        assert Lz4.LZ4_versionNumber() > 0
+        assert LZ4_MAX_INPUT_SIZE == 2113929216
+    }
+}

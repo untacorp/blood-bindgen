@@ -1,0 +1,11 @@
+/// Auto-generated Blood ABI layout verification tests.
+namespace lz4_demo
+
+test "generated ABI layouts match C" {
+    assert std.mem.size_of<LZ4_stream_u>() == 16416
+    assert std.mem.align_of<LZ4_stream_u>() == 8
+    assert std.mem.size_of<LZ4_stream_t_internal>() == 16416
+    assert std.mem.align_of<LZ4_stream_t_internal>() == 8
+    assert std.mem.size_of<LZ4_streamDecode_t_internal>() == 32
+    assert std.mem.align_of<LZ4_streamDecode_t_internal>() == 8
+}

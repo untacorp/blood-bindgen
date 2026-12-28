@@ -1474,3 +1474,447 @@ priv fn u64_ty_val(mut unit: bindgen.ir.TranslationUnit) -> bindgen.ir.TypeId {
         c_spelling: "uint64_t",
     })
 }
+
+test "codegen --slice rejects @ptr mut on pointer/handle elements and audit checks out-params + parser edge cases" {
+    let unit = bindgen.ir.TranslationUnit.new("edge_rules.h")
+    let origin = sample_origin(mut unit)
+
+    let void_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .Void },
+        layout: .None,
+        c_spelling: "void",
+    })
+    let bool_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .Bool },
+        layout: .Some(bindgen.ir.AbiLayout { size: 1, align: 1 }),
+        c_spelling: "_Bool",
+    })
+    let i32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .I32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "int32_t",
+    })
+    let char_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .CharS },
+        layout: .Some(bindgen.ir.AbiLayout { size: 1, align: 1 }),
+        c_spelling: "char",
+    })
+    let mut_cptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: char_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: false } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "char *",
+    })
+    let const_cptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: char_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const char *",
+    })
+    let mut_ptr_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: mut_cptr_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: false } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "char **",
+    })
+    let const_ptr_array_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: const_cptr_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const char * const *",
+    })
+    let mut_bool_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: bool_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: false } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "_Bool *",
+    })
+
+    // Opaque handle DB and DB** out-parameter
+    let db_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("DbHandle"),
+        usr: "c:@S@DbHandle",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: false,
+            is_packed: false,
+            layout: .None,
+            fields: [],
+        }),
+    }, true)
+    let db_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer {
+            pointee: unit.add_type(bindgen.ir.TypeNode {
+                kind: .RecordRef { decl: db_id },
+                layout: .None,
+                c_spelling: "struct DbHandle",
+            }),
+            pointee_qual: bindgen.ir.Qualifiers { is_const: false },
+        },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "struct DbHandle *",
+    })
+    let db_out_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: db_ptr_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: false } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "struct DbHandle **",
+    })
+
+    // `typedef void *VoidCtx;`
+    let void_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: void_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: false } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "void *",
+    })
+    let void_ctx_td = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("VoidCtx"),
+        usr: "c:@T@VoidCtx",
+        origin,
+        doc: .None,
+        kind: .Typedef(bindgen.ir.TypedefDecl { target_ty: void_ptr_ty }),
+    }, true)
+    let void_ctx_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .TypedefRef { decl: void_ctx_td, underlying: void_ptr_ty },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "VoidCtx",
+    })
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("open_db"),
+        usr: "c:@F@open_db",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "open_db",
+            ret_ty: i32_ty,
+            params: [
+                bindgen.ir.ParamDecl { name: .Some("out_db"), ty: db_out_ty },
+                bindgen.ir.ParamDecl { name: .Some("ctx"), ty: void_ctx_ty },
+                bindgen.ir.ParamDecl { name: .Some("flags"), ty: mut_bool_ptr_ty },
+                bindgen.ir.ParamDecl { name: .Some("ptrs"), ty: mut_ptr_ptr_ty },
+                bindgen.ir.ParamDecl { name: .Some("names"), ty: const_ptr_array_ty },
+            ],
+            is_variadic: false,
+            conv: .C,
+            linkage: .Extern,
+        }),
+    }, true)
+
+    // Codegen: `--slice` on non-const pointer-array `open_db.ptrs` MUST fail closed (rejected by Blood compiler),
+    // while const `--slice open_db.names` is valid `Option<[std.ffi.Ptr<i8>]>`.
+    let gen_bad_slice = generate(unit, EmitConfig { slice_params: ["open_db.ptrs"] })
+    assert !gen_bad_slice.blood_source.contains("fn open_db(")
+    assert gen_bad_slice.diagnostics.len() == 1
+    assert gen_bad_slice.diagnostics[0].message.contains("@ptr mut [T]")
+
+    let gen_good_slice = generate(unit, EmitConfig { slice_params: ["open_db.names"] })
+    assert gen_good_slice.diagnostics.len() == 0
+    assert gen_good_slice.blood_source.contains("@ptr names: Option<[std.ffi.Ptr<i8>]>")
+
+    // Parser + Auditor:
+    // - handles helper functions with `needs { ... } fails { ... }` BEFORE extern service
+    // - handles raw `r#"..."#`, multiline `"""..."""`, and struct field defaults
+    // - accepts idiomatic `mut out_db: Option<DbHandle>` and `VoidCtx` handle
+    let valid_src = "namespace edgetest\npub const BANNER: str = \"\"\"line1\nline2\"\"\"\npub const RAW_S: str = r#\"a \"b\" c\"#\npub const CONST_FLAG: i64 = 1\npub struct HelperCfg { pub count: i32 = 0 }\npub fn helper(x: i32) -> i32 needs { Api } fails { std.NotFound } {\n    let y = x + 1\n    y\n}\n@repr(transparent) @derive(Copy) pub struct DbHandle { priv raw: u64 }\n@repr(transparent) @derive(Copy) pub struct VoidCtx { priv raw: u64 }\npub extern service Api {\n    fn open_db(mut out_db: Option<DbHandle>, ctx: VoidCtx, @ptr mut flags: [bool], ptrs: Option<std.ffi.MutPtr<u64>>, @ptr names: Option<[std.ffi.Ptr<i8>]>) -> i32 = \"open_db\"\n}\n"
+    let pf_ok = parse_blood_ffi_file("edge_ok.blood", valid_src)
+    let rpt_ok = audit_blood_files(unit, [pf_ok], AuditConfig {})
+    assert rpt_ok.error_count == 0
+    assert rpt_ok.warning_count == 0
+    assert rpt_ok.functions_checked == 1
+    assert rpt_ok.constants_checked == 0
+
+    // Auditor MUST catch every subtle ABI violation individually:
+    let bad_src = "namespace edgetest\n@repr(transparent) pub struct DbHandle { priv raw: u32 }\n@repr(transparent) pub struct VoidCtx { pub raw: u64 }\npub extern service BadApi {\n    fn open_db(out_db: Option<DbHandle>, ctx: VoidCtx, @ptr mut flags: Option<[bool]>, ptrs: Option<std.ffi.MutPtr<i32>>, @ptr mut names: [std.ffi.Ptr<i8>]) -> i32 = \"open_db\"\n}\n"
+    let pf_bad = parse_blood_ffi_file("edge_bad.blood", bad_src)
+    let rpt_bad = audit_blood_files(unit, [pf_bad], AuditConfig {})
+    let rendered = render_audit_text("edge_rules.h", rpt_bad)
+    assert rendered.contains("DbHandle (handle)")
+    assert rendered.contains("VoidCtx (handle)")
+    assert rendered.contains("open_db(flags)") && rendered.contains("cannot contain `bool`")
+    assert rendered.contains("open_db(ptrs)") && rendered.contains("double pointer")
+    assert rendered.contains("open_db(names)") && rendered.contains("grants unneeded write access")
+    assert rpt_bad.error_count >= 5
+}
+
+test "codegen omits @derive(Copy) for structs > 64 bytes and small structs pointing to them" {
+    let unit = bindgen.ir.TranslationUnit.new("copy_prop.h")
+    let origin = sample_origin(mut unit)
+
+    let u8_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .U8 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 1, align: 1 }),
+        c_spelling: "uint8_t",
+    })
+    let big_arr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Array { elem: u8_ty, len: 80, elem_qual: bindgen.ir.Qualifiers {} },
+        layout: .Some(bindgen.ir.AbiLayout { size: 80, align: 1 }),
+        c_spelling: "uint8_t[80]",
+    })
+    let big_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("BigTable"),
+        usr: "c:@S@BigTable",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 80, align: 1 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("buf"), ty: big_arr_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, true)
+    let big_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: big_id },
+        layout: .Some(bindgen.ir.AbiLayout { size: 80, align: 1 }),
+        c_spelling: "struct BigTable",
+    })
+    let big_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: big_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const struct BigTable *",
+    })
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("SmallRef"),
+        usr: "c:@S@SmallRef",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("vtab"), ty: big_ptr_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, true)
+
+    let bundle = generate(unit, EmitConfig {})
+    assert bundle.blood_source.contains("@repr(C) @align(1)\npub struct BigTable")
+    assert bundle.blood_source.contains("@repr(C) @align(8)\npub struct SmallRef")
+}
+
+test "audit verifies anonymous records, opaque unions, erased pointers, chained enums, and rejects mismatches" {
+    let unit = bindgen.ir.TranslationUnit.new("audit_advanced.h")
+    let origin = sample_origin(mut unit)
+
+    let i32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .I32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "int32_t",
+    })
+    let u64_ty = u64_ty_val(mut unit)
+    let char_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .CharS },
+        layout: .Some(bindgen.ir.AbiLayout { size: 1, align: 1 }),
+        c_spelling: "char",
+    })
+    let const_cstr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: char_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const char *",
+    })
+    let const_i32_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: i32_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const int32_t *",
+    })
+
+    let anon_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .None,
+        usr: "c:@Sa@anon1",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("tag"), ty: i32_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+                bindgen.ir.RecordField { name: .Some("val"), ty: u64_ty, offset_bits: 64, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, true)
+    let anon_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: anon_id },
+        layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 8 }),
+        c_spelling: "struct (unnamed)",
+    })
+    let anon_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: anon_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const struct (unnamed) *",
+    })
+
+    let union_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("FlexU"),
+        usr: "c:@U@FlexU",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Union,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("tag"), ty: i32_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+                bindgen.ir.RecordField { name: .Some("bits"), ty: u64_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, true)
+    let union_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: union_id },
+        layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 8 }),
+        c_spelling: "union FlexU",
+    })
+    let union_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: union_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: false } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "union FlexU *",
+    })
+
+    let sys_opaque_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("SysOpaque"),
+        usr: "c:@S@SysOpaque",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: false,
+            is_packed: false,
+            layout: .None,
+            fields: [],
+        }),
+    }, false)
+    let sys_opaque_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: sys_opaque_id },
+        layout: .None,
+        c_spelling: "struct SysOpaque",
+    })
+    let sys_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: sys_opaque_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const struct SysOpaque *",
+    })
+
+    // Concrete sub-header record NOT in `top_decls` (`is_top_level = false`), embedded by value in a top-level struct.
+    let sub_work_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("SubWork"),
+        usr: "c:@S@SubWork",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("seq"), ty: u64_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, false)
+    let sub_work_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: sub_work_id },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "struct SubWork",
+    })
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("TopJob"),
+        usr: "c:@S@TopJob",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("work"), ty: sub_work_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, true)
+
+    let color_enum_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("ColorCode"),
+        usr: "c:@E@ColorCode",
+        origin,
+        doc: .None,
+        kind: .Enum(bindgen.ir.EnumDecl {
+            is_definition: true,
+            underlying_ty: .Some(i32_ty),
+            layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+            constants: [
+                bindgen.ir.EnumConstant { name: "COLOR_OK", signed_val: 0, unsigned_val: 0, is_unsigned: false },
+                bindgen.ir.EnumConstant { name: "COLOR_ERR", signed_val: 2, unsigned_val: 2, is_unsigned: false },
+            ],
+        }),
+    }, true)
+    let color_enum_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .EnumRef { decl: color_enum_id },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "enum ColorCode",
+    })
+    let color_alias_td = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("ColorAlias"),
+        usr: "c:@T@ColorAlias",
+        origin,
+        doc: .None,
+        kind: .Typedef(bindgen.ir.TypedefDecl { target_ty: color_enum_ty }),
+    }, true)
+    let color_alias_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .TypedefRef { decl: color_alias_td, underlying: color_enum_ty },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "ColorAlias",
+    })
+
+    // Macro `#define COLOR_ERR 2` shadowing the enum constant.
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("COLOR_ERR"),
+        usr: "c:audit_advanced.h@macro@COLOR_ERR",
+        origin,
+        doc: .None,
+        kind: .Constant(bindgen.ir.ConstantValue.Signed(2)),
+    }, true)
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("inspect"),
+        usr: "c:@F@inspect",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "inspect",
+            ret_ty: color_alias_ty,
+            params: [
+                bindgen.ir.ParamDecl { name: .Some("a"), ty: anon_ptr_ty },
+                bindgen.ir.ParamDecl { name: .Some("u"), ty: union_ptr_ty },
+                bindgen.ir.ParamDecl { name: .Some("sys"), ty: sys_ptr_ty },
+                bindgen.ir.ParamDecl { name: .Some("label"), ty: const_cstr_ty },
+                bindgen.ir.ParamDecl { name: .Some("nums"), ty: const_i32_ptr_ty },
+            ],
+            is_variadic: false,
+            conv: .C,
+            linkage: .Extern,
+        }),
+    }, true)
+
+    let ok_src = "namespace adv\n@repr(C) @align(8)\npub struct SubWork {\n    pub seq: u64\n}\n@repr(C) @align(8)\npub struct TopJob {\n    pub work: SubWork\n}\n@repr(C) @align(8)\npub struct Anon_1 {\n    pub tag: i32\n    pub val: u64\n}\n@repr(C) @align(8)\npub struct FlexU {\n    priv raw_bytes: [u8; 16]\n}\n@repr(transparent) @derive(Copy, Eq, Hash, Show)\npub struct ColorCode {\n    pub raw: i32\n}\n@repr(transparent) @derive(Copy, Eq, Hash, Show)\npub struct ColorAlias {\n    pub raw: ColorCode\n}\npub const COLOR_ERR: ColorCode = ColorCode { raw: 2 }\npub extern service AdvApi {\n    fn inspect(a: Option<std.ffi.Ptr<Anon_1>>, u: Option<std.ffi.MutPtr<FlexU>>, sys: Option<std.ffi.Ptr<()>>, @ptr label: Option<[u8]>, nums: Option<std.ffi.Ptr<i32>>) -> ColorAlias = \"inspect\"\n}\n"
+    let pf_ok = parse_blood_ffi_file("adv_ok.blood", ok_src)
+    let rpt_ok = audit_blood_files(unit, [pf_ok], AuditConfig {})
+    assert rpt_ok.error_count == 0
+    assert rpt_ok.warning_count == 0
+    assert rpt_ok.structs_checked == 6
+    assert rpt_ok.functions_checked == 1
+    assert rpt_ok.constants_checked == 1
+
+    let bad_src = "namespace adv\n@repr(C) @align(8)\npub struct SubWork {\n    pub seq: u8\n}\n@repr(C) @align(8)\npub struct TopJob {\n    pub work: SubWork\n}\n@repr(C) @align(8)\npub struct Anon_1 {\n    pub tag: u8\n    pub val: u64\n}\n@repr(C) @align(4)\npub struct FlexU {\n    priv raw_bytes: [u8; 16]\n}\n@repr(transparent)\npub struct OtherEnum {\n    pub raw: i32\n}\n@repr(transparent)\npub struct ColorAlias {\n    pub raw: OtherEnum\n}\npub const COLOR_ERR: ColorCode = ColorCode { raw: 9 }\npub extern service AdvBadApi {\n    fn inspect(a: Option<std.ffi.Ptr<Anon_1>>, u: Option<std.ffi.MutPtr<FlexU>>, sys: Option<std.ffi.Ptr<()>>, @ptr label: Option<[u8]>, nums: Option<std.ffi.Ptr<()>>) -> ColorAlias = \"inspect\"\n}\n"
+    let pf_bad = parse_blood_ffi_file("adv_bad.blood", bad_src)
+    let rpt_bad = audit_blood_files(unit, [pf_bad], AuditConfig {})
+    let rendered = render_audit_text("audit_advanced.h", rpt_bad)
+    assert rendered.contains("SubWork.seq")
+    assert rendered.contains("Anon_1.tag")
+    assert rendered.contains("FlexU") && rendered.contains("opaque storage alignment mismatch")
+    assert rendered.contains("ColorAlias") && rendered.contains("C enum uses `i32`")
+    assert rendered.contains("COLOR_ERR") && rendered.contains("enum constant mismatch")
+    assert rendered.contains("inspect(nums)")
+    assert rpt_bad.error_count >= 6
+}

@@ -1,0 +1,49 @@
+namespace cairo_demo
+
+test "cairo draws surface shapes, writes PNG file, and reloads dimensions cleanly" {
+    provide { Cairo, std.mem.Arena, std.sys.SystemEnv, std.sys.SystemFs } {
+        let (w, h, stride) = render_and_measure_surface(40, 28)
+        assert w == 40
+        assert h == 28
+        assert stride == 160
+
+        let dir = std.test.TempDir.with_prefix("blood_cairo_png")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let png_path = std.path.join(dir.path(), "render.png")
+        let c_path = std.ffi.CStr.from_str(png_path)?
+
+        let fmt_argb32 = cairo_format_t { raw: CAIRO_FORMAT_ARGB32 }
+        let .Some(surf) = Cairo.cairo_image_surface_create(fmt_argb32, 48, 32) else {
+            assert false
+            return
+        }
+        defer Cairo.cairo_surface_destroy(.Some(surf))
+
+        let .Some(cr) = Cairo.cairo_create(.Some(surf)) else {
+            assert false
+            return
+        }
+        defer Cairo.cairo_destroy(.Some(cr))
+
+        Cairo.cairo_set_source_rgb(.Some(cr), 0.2, 0.7, 0.3)
+        Cairo.cairo_rectangle(.Some(cr), 8.0, 8.0, 24.0, 16.0)
+        Cairo.cairo_fill(.Some(cr))
+        Cairo.cairo_surface_flush(.Some(surf))
+
+        assert Cairo.cairo_surface_write_to_png(.Some(surf), .Some(c_path)).raw == CAIRO_STATUS_SUCCESS
+
+        let png_bytes = std.sys.Fs.read(png_path)?
+        assert png_bytes.len() > 8
+        assert png_bytes[0] == 0x89u8 && png_bytes[1] == 'P' && png_bytes[2] == 'N' && png_bytes[3] == 'G'
+
+        let .Some(reloaded) = Cairo.cairo_image_surface_create_from_png(.Some(c_path)) else {
+            assert false
+            return
+        }
+        defer Cairo.cairo_surface_destroy(.Some(reloaded))
+        assert Cairo.cairo_surface_status(.Some(reloaded)).raw == CAIRO_STATUS_SUCCESS
+        assert Cairo.cairo_image_surface_get_width(.Some(reloaded)) == 48
+        assert Cairo.cairo_image_surface_get_height(.Some(reloaded)) == 32
+    }
+}

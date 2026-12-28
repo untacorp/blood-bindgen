@@ -70,22 +70,23 @@ pub fn render_blood_source(plan: PlannedUnit) -> str {
 
     for r in plan.records {
         push_doc(mut out, r.doc, "")
+        let copy_suffix = if r.allow_copy { " @derive(Copy)" } else { "" }
         match r.kind {
             .OpaqueHandle => {
-                out.push_str("@repr(transparent) @derive(Copy)\n")
+                out.push_str("@repr(transparent)${copy_suffix}\n")
                 out.push_str("pub struct ${r.blood_name} {\n")
                 out.push_str("    priv raw: u64\n")
                 out.push_str("}\n\n")
             }
             .OpaquePaddedStruct { layout, reason } => {
                 out.push_str("/// Opaque ABI-pinned storage (${reason}): size=${layout.size}, align=${layout.align}\n")
-                out.push_str("@repr(C) @align(${layout.align}) @derive(Copy)\n")
+                out.push_str("@repr(C) @align(${layout.align})${copy_suffix}\n")
                 out.push_str("pub struct ${r.blood_name} {\n")
                 out.push_str("    priv raw_bytes: [u8; ${layout.size}]\n")
                 out.push_str("}\n\n")
             }
             .Struct { layout, fields } => {
-                out.push_str("@repr(C) @align(${layout.align}) @derive(Copy)\n")
+                out.push_str("@repr(C) @align(${layout.align})${copy_suffix}\n")
                 out.push_str("pub struct ${r.blood_name} {\n")
                 for f in fields {
                     out.push_str("    pub ${f.blood_name}: ${f.blood_ty}\n")
@@ -93,7 +94,7 @@ pub fn render_blood_source(plan: PlannedUnit) -> str {
                 out.push_str("}\n\n")
             }
             .Union { layout, fields } => {
-                out.push_str("@repr(C, union) @align(${layout.align}) @derive(Copy)\n")
+                out.push_str("@repr(C, union) @align(${layout.align})${copy_suffix}\n")
                 out.push_str("pub struct ${r.blood_name} {\n")
                 for f in fields {
                     out.push_str("    pub ${f.blood_name}: ${f.blood_ty}\n")
@@ -105,7 +106,11 @@ pub fn render_blood_source(plan: PlannedUnit) -> str {
 
     for td in plan.typedefs {
         push_doc(mut out, td.doc, "")
-        out.push_str("@repr(transparent) @derive(Copy)\n")
+        if td.allow_copy {
+            out.push_str("@repr(transparent) @derive(Copy)\n")
+        } else {
+            out.push_str("@repr(transparent)\n")
+        }
         out.push_str("pub struct ${td.blood_name} {\n")
         out.push_str("    pub raw: ${td.target_blood_ty}\n")
         out.push_str("}\n\n")

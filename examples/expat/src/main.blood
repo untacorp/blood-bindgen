@@ -1,0 +1,64 @@
+/// Streams chunked XML parsing via `libexpat` with C -> Blood element/text callbacks and zero `std.Unsafe`.
+namespace expat_demo
+
+priv fn on_start_elem(
+    _user_data: Option<std.ffi.MutPtr<()>>,
+    _name: Option<std.ffi.Ptr<i8>>,
+    _attrs: Option<std.ffi.MutPtr<u64>>,
+) {}
+
+priv fn on_end_elem(_user_data: Option<std.ffi.MutPtr<()>>, _name: Option<std.ffi.Ptr<i8>>) {}
+
+priv fn on_char_data(_user_data: Option<std.ffi.MutPtr<()>>, _s: Option<std.ffi.Ptr<i8>>, _len: i32) {}
+
+pub fn parse_xml_chunks(chunks: [str]) -> (XML_Status, u64, u64) needs { Expat } {
+    let .Some(parser) = Expat.XML_ParserCreate(.None) else {
+        return (XML_STATUS_ERROR, 0u64, 0u64)
+    }
+    defer Expat.XML_ParserFree(.Some(parser))
+
+    Expat.XML_SetElementHandler(.Some(parser), on_start_elem, on_end_elem)
+    Expat.XML_SetCharacterDataHandler(.Some(parser), on_char_data)
+
+    for i in 0..chunks.len() {
+        let ch = chunks[i]
+        let is_final = if i + 1 == chunks.len() { 1 } else { 0 }
+        let st = Expat.XML_Parse(.Some(parser), .Some(ch), ch.len().to_i32(), is_final)
+        if st != XML_STATUS_OK {
+            return (
+                st,
+                Expat.XML_GetCurrentLineNumber(.Some(parser)).to_u64(),
+                Expat.XML_GetCurrentByteIndex(.Some(parser)).to_i64().to_u64(),
+            )
+        }
+    }
+
+    (
+        XML_STATUS_OK,
+        Expat.XML_GetCurrentLineNumber(.Some(parser)).to_u64(),
+        Expat.XML_GetCurrentByteIndex(.Some(parser)).to_i64().to_u64(),
+    )
+}
+
+pub fn main() -> u8 {
+    provide { Expat, std.sys.SystemStdio } {
+        let chunks: [str] = [
+            "<pkg name=\"blood-bindgen\">\n",
+            "  <lang>Blood</lang>\n",
+            "  <abi>C11</abi>\n",
+            "</pkg>",
+        ]
+        let (st, lines, bytes) = parse_xml_chunks(chunks)
+        if st != XML_STATUS_OK {
+            std.sys.Stdio.eprintln("expat parse failed")
+            return 1u8
+        }
+        let ver = Expat.XML_ExpatVersionInfo()
+        std.sys.Stdio.write_out(
+            "expat ${ver.major}.${ver.minor}.${ver.micro} ok: lines=${lines} bytes=${bytes}\n",
+        ) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

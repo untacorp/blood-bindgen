@@ -1,0 +1,65 @@
+/// Compresses, decompresses, and CRC-32 checksums bytes via system `zlib` without `std.Unsafe`.
+namespace zlib_demo
+
+pub fn roundtrip_zlib(input: str) -> Vec<u8> needs { Zlib } {
+    let src_len = std.ffi.CULong.from_u64(input.len())
+    let bound = Zlib.compressBound(src_len).to_u64()
+    let compressed: Vec<u8> = Vec.filled(bound, 0u8)
+    let comp_len_buf: Vec<std.ffi.CULong> = [std.ffi.CULong.from_u64(bound)]
+
+    let rc = Zlib.compress2(mut compressed, mut comp_len_buf, .Some(input), src_len, Z_BEST_COMPRESSION.to_i32())
+    assert rc == Z_OK.to_i32()
+    let comp_len = comp_len_buf[0].to_u64()
+    assert comp_len > 0 && comp_len < input.len()
+
+    let restored: Vec<u8> = Vec.filled(input.len(), 0u8)
+    let out_len_buf: Vec<std.ffi.CULong> = [std.ffi.CULong.from_u64(input.len())]
+    let frame = compressed.slice(0, comp_len)
+    let dec_rc = Zlib.uncompress(mut restored, mut out_len_buf, .Some(frame), comp_len_buf[0])
+    assert dec_rc == Z_OK.to_i32()
+    assert out_len_buf[0].to_u64() == input.len()
+    restored
+}
+
+pub fn crc32_bytes(data: [u8]) -> u64 needs { Zlib } {
+    let init = Zlib.crc32(std.ffi.CULong.from_u64(0u64), .None, 0u32)
+    Zlib.crc32(init, .Some(data), data.len().to_u32()).to_u64()
+}
+
+pub fn main() -> u8 {
+    provide { Zlib, std.sys.SystemStdio } {
+        let sample = "Pure Blood v0.0.25 calling zlib compress2/uncompress/crc32 via @ptr slices without std.Unsafe!"
+        let bound = Zlib.compressBound(std.ffi.CULong.from_u64(sample.len())).to_u64()
+        let compressed: Vec<u8> = Vec.filled(bound, 0u8)
+        let comp_len_buf: Vec<std.ffi.CULong> = [std.ffi.CULong.from_u64(bound)]
+        let rc = Zlib.compress2(
+            mut compressed,
+            mut comp_len_buf,
+            .Some(sample),
+            std.ffi.CULong.from_u64(sample.len()),
+            Z_DEFAULT_COMPRESSION.to_i32(),
+        )
+        if rc != Z_OK.to_i32() {
+            std.sys.Stdio.eprintln("zlib compress2 failed: ${rc}")
+            return 1u8
+        }
+        let restored = roundtrip_zlib(sample)
+        let restored_str = std.text.from_utf8(restored) catch {
+            std.Malformed => {
+                std.sys.Stdio.eprintln("invalid utf-8 from zlib uncompress")
+                return 1u8
+            }
+        }
+        if restored_str != sample {
+            std.sys.Stdio.eprintln("zlib roundtrip mismatch")
+            return 1u8
+        }
+        let sum = crc32_bytes(restored_str)
+        std.sys.Stdio.write_out(
+            "zlib ${ZLIB_VERSION} roundtrip ok: ${sample.len()} -> ${comp_len_buf[0].to_u64()} -> ${restored_str.len()} bytes (crc32=${sum})\n",
+        ) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

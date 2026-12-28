@@ -1,0 +1,33 @@
+/// Auto-generated Blood ABI layout verification tests.
+namespace expat_demo
+
+test "generated ABI layouts match C" {
+    assert std.mem.size_of<XML_Status>() == 4
+    assert std.mem.align_of<XML_Status>() == 4
+    assert std.mem.size_of<XML_Error>() == 4
+    assert std.mem.align_of<XML_Error>() == 4
+    assert std.mem.size_of<XML_Content_Type>() == 4
+    assert std.mem.align_of<XML_Content_Type>() == 4
+    assert std.mem.size_of<XML_Content_Quant>() == 4
+    assert std.mem.align_of<XML_Content_Quant>() == 4
+    assert std.mem.size_of<XML_Parsing>() == 4
+    assert std.mem.align_of<XML_Parsing>() == 4
+    assert std.mem.size_of<XML_ParamEntityParsing>() == 4
+    assert std.mem.align_of<XML_ParamEntityParsing>() == 4
+    assert std.mem.size_of<XML_FeatureEnum>() == 4
+    assert std.mem.align_of<XML_FeatureEnum>() == 4
+    assert std.mem.size_of<XML_ParserStruct>() == 8
+    assert std.mem.align_of<XML_ParserStruct>() == 8
+    assert std.mem.size_of<XML_cp>() == 32
+    assert std.mem.align_of<XML_cp>() == 8
+    assert std.mem.size_of<XML_Memory_Handling_Suite>() == 24
+    assert std.mem.align_of<XML_Memory_Handling_Suite>() == 8
+    assert std.mem.size_of<XML_Encoding>() == 1048
+    assert std.mem.align_of<XML_Encoding>() == 8
+    assert std.mem.size_of<XML_ParsingStatus>() == 8
+    assert std.mem.align_of<XML_ParsingStatus>() == 4
+    assert std.mem.size_of<XML_Expat_Version>() == 12
+    assert std.mem.align_of<XML_Expat_Version>() == 4
+    assert std.mem.size_of<XML_Feature>() == 24
+    assert std.mem.align_of<XML_Feature>() == 8
+}

@@ -1,0 +1,19 @@
+namespace cpp_extern_c_demo
+
+test "cpp_extern_c binds extern C symbols, skips C++ classes, and executes against C++17 impl" {
+    provide { RingApi } {
+        assert RING_API_VERSION == 3
+
+        let (st, s) = run_ring(5, [1, 2, 3, 4, 5])
+        assert st == RING_OK
+        assert s.count == 5u32
+        assert s.scaled_sum == 75
+
+        let empty_vals: [i32] = []
+        let (bad_st, _) = run_ring(5, empty_vals)
+        assert bad_st == RING_ERR_BAD_SIZE
+
+        let direct_buf: Vec<RingSummary> = [RingSummary { count: 9u32, scaled_sum: 9 }]
+        assert RingApi.ring_compute(.None, .None, 0u32, mut direct_buf) == RING_ERR_BAD_SIZE
+    }
+}

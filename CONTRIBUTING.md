@@ -12,10 +12,11 @@ Thank you for your interest in improving `blood-bindgen`!
    blood test
    blood build bindgen.cli.main -o ./blood-bindgen
    ```
-3. Also verify the included examples still check, test, and execute cleanly (`examples/zstd` requires `libzstd-dev`):
+3. Also verify the included examples still check, lint, test, and execute cleanly (install system dev headers as listed in each example's README and `.github/workflows/ci.yml`):
    ```sh
-   (cd examples/c_vec && blood check && blood lint && blood test && blood run)
-   (cd examples/zstd && blood check && blood lint && blood test && blood run)
+   for ex in c_vec zstd lz4 zlib sqlite expat png cairo libuv curl cpp_extern_c; do
+     (cd "examples/$ex" && blood check && blood lint && blood test && blood run)
+   done
    ```
 
 ## Engineering Guidelines

@@ -72,6 +72,15 @@ pub fn TranslationUnit.file_path_view(u: TranslationUnit, id: FileId) -> Option<
     u.files.get_view(id.index())
 }
 
+/// Returns the typed `DeclId` for slot `idx` when within `decls.len()`.
+pub fn TranslationUnit.decl_id(u: TranslationUnit, idx: u64) -> Option<DeclId> {
+    if idx < u.decls.len() {
+        .Some(decl_id_new(idx))
+    } else {
+        .None
+    }
+}
+
 pub fn TranslationUnit.add_type(mut u: TranslationUnit, move node: TypeNode) -> TypeId {
     let id = type_id_new(u.types.len())
     u.types.push(move node)
