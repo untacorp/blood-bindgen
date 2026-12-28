@@ -16,6 +16,9 @@ test "zstd compresses, inspects frame header, decompresses, and flags corrupt in
             std.ffi.CSize.from_u64(4),
         )
         assert Zstd.ZSTD_isError(bad) != 0u32
-        assert Zstd.ZSTD_getFrameContentSize(.None, std.ffi.CSize.from_u64(0)) == std.u64.MAX - 1
+        assert Zstd.ZSTD_getFrameContentSize(.None, std.ffi.CSize.from_u64(0)) == ZSTD_CONTENTSIZE_ERROR
+        assert ZSTD_VERSION_NUMBER >= 10500
+        assert ZSTD_VERSION_STRING.len() > 0
+        assert ZSTD_BLOCKSIZE_MAX == (1 << ZSTD_BLOCKSIZELOG_MAX)
     }
 }

@@ -189,12 +189,7 @@ priv fn build_name_table(
                     decl_names.insert(id.index(), unique)
                 }
             }
-            .Constant(_) => {
-                let raw_name = owned_or(d.name, "CONST_${id.index()}")
-                let clean = sanitize_ident(raw_name, "CONST_${id.index()}")
-                let unique = claim_unique_name(clean, mut used_top_names)
-                decl_names.insert(id.index(), unique)
-            }
+            .Constant(_) => {}
         }
     }
 

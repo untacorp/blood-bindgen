@@ -20,6 +20,7 @@ pub fn roundtrip_zstd(input: str) -> Vec<u8> needs { Zstd } {
 
     let frame = compressed.slice(0, comp_len)
     let raw_size = Zstd.ZSTD_getFrameContentSize(.Some(frame), std.ffi.CSize.from_u64(comp_len))
+    assert raw_size != ZSTD_CONTENTSIZE_UNKNOWN && raw_size != ZSTD_CONTENTSIZE_ERROR
     assert raw_size == src_len
 
     let restored: Vec<u8> = Vec.filled(raw_size, 0u8)

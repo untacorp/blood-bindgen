@@ -51,6 +51,23 @@ pub struct CxMacroToken {
     pub is_negative: i32
 }
 
+/// `BloodClangMacroEval` returned by `shim.c` (40 bytes on LP64).
+@repr(C) @derive(Copy)
+pub struct CxMacroEval {
+    pub kind: i32
+    pub pad: i32
+    pub i_val: i64
+    pub u_val: u64
+    pub f_val: f64
+    pub str_ptr: u64
+}
+
+/// `BloodClangOwnedStr` returned by `shim.c` (8 bytes on LP64).
+@repr(C) @derive(Copy)
+pub struct CxOwnedStr {
+    pub str_ptr: u64
+}
+
 @repr(transparent) @derive(Copy)
 pub struct CxIndex {
     priv raw: u64
@@ -87,6 +104,16 @@ pub extern service Libclang {
         options: u32,
         mut out_tu: Option<CxTranslationUnit>,
     ) -> i32 = "blood_clang_parse_tu"
+
+    fn parse_tu_unsaved(
+        index: CxIndex,
+        source_filename: std.ffi.CStr,
+        unsaved_contents: std.ffi.CStr,
+        unsaved_len: u64,
+        arg_ptrs: [u64],
+        options: u32,
+        mut out_tu: Option<CxTranslationUnit>,
+    ) -> i32 = "blood_clang_parse_tu_unsaved"
 
     fn get_num_diagnostics(tu: CxTranslationUnit) -> u32 = "clang_getNumDiagnostics"
     fn get_diagnostic(tu: CxTranslationUnit, idx: u32) -> Option<CxDiagnostic> = "clang_getDiagnostic"
@@ -153,4 +180,11 @@ pub extern service Libclang {
     fn cursor_list_get(move list: CxCursorList, index: u64) -> CxCursor = "blood_clang_cursor_list_get"
     fn cursor_list_free(move list: CxCursorList) = "blood_clang_cursor_list_free"
     fn macro_literal(tu: CxTranslationUnit, move cursor: CxCursor) -> CxMacroToken = "blood_clang_macro_literal"
+    fn macro_is_expr_candidate(tu: CxTranslationUnit, move cursor: CxCursor) -> i32 = "blood_clang_macro_is_expr_candidate"
+    fn eval_var_cursor(move cursor: CxCursor) -> CxMacroEval = "blood_clang_eval_var_cursor"
+    fn macro_eval_str(move ev: CxMacroEval) -> Option<std.ffi.CStr> = "blood_clang_macro_eval_str"
+    fn macro_eval_free(move ev: CxMacroEval) = "blood_clang_macro_eval_free"
+    fn macro_body_idents(tu: CxTranslationUnit, move cursor: CxCursor) -> CxOwnedStr = "blood_clang_macro_body_idents"
+    fn owned_str_view(move s: CxOwnedStr) -> Option<std.ffi.CStr> = "blood_clang_owned_str_view"
+    fn owned_str_free(move s: CxOwnedStr) = "blood_clang_owned_str_free"
 }

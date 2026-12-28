@@ -68,3 +68,168 @@ pub fn run_c_layout_check(
 ) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { VerifyFailure } {
     run_c_syntax_check("verify_layout.c", c_source, header_dir, clang_args)?
 }
+
+priv fn resolve_ar_tool() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("AR") is .Some(ar_bin) {
+        if ar_bin.len() > 0 {
+            return ar_bin
+        }
+    }
+    "ar"
+}
+
+priv fn has_windows_target_flag(clang_args: Vec<str>) -> bool {
+    for a in clang_args {
+        if a.starts_with("--target=") && a.contains("windows") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_verify_file(path: str, content: str) -> () needs { std.sys.Fs } fails { VerifyFailure } {
+    std.sys.write_text(path, content) catch {
+        std.sys.IoError { kind, path: ep } => fail VerifyFailure.ToolIo {
+            message: "failed to write `${ep}`: ${kind}",
+        }
+    }
+}
+
+priv fn run_tool_checked(
+    bin: str,
+    args: Vec<str>,
+    cwd: Option<str>,
+) -> () needs { std.sys.Process } fails { VerifyFailure } {
+    let cmd = std.sys.command(bin)
+    cmd.args = args.clone()
+    if cwd is .Some(dir) {
+        cmd.cwd = dir.clone()
+    }
+    let _ = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => {
+            let msg = if output.stderr.len() > 0 {
+                output.stderr
+            } else {
+                output.stdout
+            }
+            fail VerifyFailure.CompilerRejected { stderr: msg }
+        }
+        std.sys.IoError { kind, path } => fail VerifyFailure.ToolIo {
+            message: "failed to run `${path}`: ${kind}",
+        }
+    }
+}
+
+priv fn build_roundtrip_manifest(emitted_symbols: Vec<str>) -> str {
+    let out = std.text.Builder.with_capacity(512)
+    out.push_str("Package {\n")
+    out.push_str("    name: \"bg_roundtrip_verify\"\n")
+    out.push_str("    version: \"0.1.0\"\n")
+    out.push_str("    src: \"src\"\n")
+    out.push_str("    caps: []\n")
+    out.push_str("    ffi: Ffi {\n")
+    out.push_str("        symbols: [\n")
+    out.push_str("            \"__bg_rt_*\",\n")
+    let seen = Set.new<str>()
+    for sym in emitted_symbols {
+        if sym.len() > 0 && !sym.starts_with("__bg_rt_") && seen.insert(sym.clone()) {
+            out.push_str("            \"${sym}\",\n")
+        }
+    }
+    out.push_str("        ]\n")
+    out.push_str("        common: Link {\n")
+    out.push_str("            libs: [\"bg_roundtrip\"]\n")
+    out.push_str("            ld_flags: [\"-Lvendor/lib\"]\n")
+    out.push_str("        }\n")
+    out.push_str("    }\n")
+    out.push_str("}\n")
+    out.finish()
+}
+
+/// Compiles `rt_bundle.c_source` (+ optional `wrap_c_source` object verification) with `$BLOOD_CC`,
+/// archives it into a local static library, writes a temporary Blood package containing `blood_source`,
+/// `verify_blood_source`, and `rt_bundle.blood_source`, and executes `blood check` + `blood test`.
+pub fn run_roundtrip_verify(
+    blood_source: str,
+    verify_blood_source: str,
+    wrap_c_source: str,
+    emitted_symbols: Vec<str>,
+    rt_bundle: bindgen.codegen.RoundtripBundle,
+    header_dir: str,
+    clang_args: Vec<str>,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { VerifyFailure } {
+    let tmp = std.test.TempDir.with_prefix("blood_bindgen_roundtrip") catch {
+        std.sys.IoError { kind, path } => fail VerifyFailure.ToolIo {
+            message: "failed to create temp dir `${path}`: ${kind}",
+        }
+    }
+    defer std.test.TempDir.close_quiet(move tmp)
+
+    let pkg_dir = std.path.join(tmp.path(), "pkg")
+    let src_dir = std.path.join(pkg_dir, "src")
+    let lib_dir = std.path.join(pkg_dir, "vendor/lib")
+    std.sys.Fs.make_dir_all(src_dir) catch {
+        std.sys.IoError { kind, path } => fail VerifyFailure.ToolIo {
+            message: "failed to create `${path}`: ${kind}",
+        }
+    }
+    std.sys.Fs.make_dir_all(lib_dir) catch {
+        std.sys.IoError { kind, path } => fail VerifyFailure.ToolIo {
+            message: "failed to create `${path}`: ${kind}",
+        }
+    }
+
+    let rt_c_path = std.path.join(tmp.path(), "roundtrip_probe.c")
+    let rt_o_path = std.path.join(tmp.path(), "roundtrip_probe.o")
+    let rt_a_path = std.path.join(lib_dir, "libbg_roundtrip.a")
+    write_verify_file(rt_c_path, rt_bundle.c_source)?
+
+    let cc = resolve_c_compiler()
+    let cc_args: Vec<str> = ["-c"]
+    if !has_windows_target_flag(clang_args) {
+        cc_args.push("-fPIC")
+    }
+    if header_dir.len() > 0 {
+        cc_args.push("-I${header_dir}")
+    }
+    for a in clang_args {
+        cc_args.push(a.clone())
+    }
+    cc_args.push(rt_c_path)
+    cc_args.push("-o")
+    cc_args.push(rt_o_path.clone())
+    run_tool_checked(cc, cc_args, .None)?
+
+    if wrap_c_source.len() > 0 {
+        let wrap_c_path = std.path.join(tmp.path(), "wrappers_probe.c")
+        let wrap_o_path = std.path.join(tmp.path(), "wrappers_probe.o")
+        write_verify_file(wrap_c_path, wrap_c_source)?
+        let wc_args: Vec<str> = ["-c"]
+        if !has_windows_target_flag(clang_args) {
+            wc_args.push("-fPIC")
+        }
+        if header_dir.len() > 0 {
+            wc_args.push("-I${header_dir}")
+        }
+        for a in clang_args {
+            wc_args.push(a.clone())
+        }
+        wc_args.push(wrap_c_path)
+        wc_args.push("-o")
+        wc_args.push(wrap_o_path)
+        run_tool_checked(cc, wc_args, .None)?
+    }
+
+    let ar = resolve_ar_tool()
+    run_tool_checked(ar, ["rcs", rt_a_path, rt_o_path], .None)?
+
+    write_verify_file(std.path.join(pkg_dir, "package.blood"), build_roundtrip_manifest(emitted_symbols))?
+    write_verify_file(std.path.join(src_dir, "bindings.blood"), blood_source)?
+    write_verify_file(std.path.join(src_dir, "layout_tests.blood"), verify_blood_source)?
+    write_verify_file(std.path.join(src_dir, "roundtrip_tests.blood"), rt_bundle.blood_source)?
+
+    run_tool_checked("blood", ["check"], .Some(pkg_dir.clone()))?
+    run_tool_checked("blood", ["test"], .Some(pkg_dir))?
+}

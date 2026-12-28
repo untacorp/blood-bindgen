@@ -12,6 +12,7 @@ pub struct ParseOptions {
     pub clang_args: Vec<str> = []
     pub skip_function_bodies: bool = true
     pub include_macros: bool = true
+    pub probe_macros: bool = true
     pub include_system_headers: bool = false
     pub allow_file_prefixes: Vec<str> = []
 }
@@ -115,6 +116,58 @@ pub fn TranslationUnit.open(
 
     TranslationUnit { raw: tu }
 }
+
+/// Parses an in-memory C probe buffer without failing on probe-level compile diagnostics.
+pub fn TranslationUnit.open_unsaved_probe(
+    idx: Index,
+    virtual_path: str,
+    contents: str,
+    clang_args: Vec<str>,
+) -> Option<TranslationUnit> needs { Libclang, std.mem.Arena } fails { Error } {
+    let c_path = std.ffi.CStr.from_str(virtual_path) catch {
+        std.Malformed => fail Error.InvalidPath { message: "virtual path contains interior NUL byte" }
+    }
+    let c_body = std.ffi.CStr.from_str(contents) catch {
+        std.Malformed => fail Error.InvalidPath { message: "probe source contains interior NUL byte" }
+    }
+
+    let arg_cstrs: Vec<std.ffi.CStr> = []
+    let arg_ptrs: Vec<u64> = []
+    for a in clang_args {
+        let cs = std.ffi.CStr.from_str(a) catch {
+            std.Malformed => fail Error.InvalidPath { message: "clang arg contains interior NUL byte" }
+        }
+        arg_ptrs.push(cs.as_ptr())
+        arg_cstrs.push(cs)
+    }
+
+    // CXTranslationUnit_SkipFunctionBodies = 0x40
+    let tu_opt: Option<CxTranslationUnit> = .None
+    let err = Libclang.parse_tu_unsaved(
+        idx.raw,
+        c_path,
+        c_body,
+        contents.len(),
+        arg_ptrs.view_of(),
+        64u32,
+        mut tu_opt,
+    )
+    keep_cstrs(arg_cstrs)
+    keep_cstr(c_path)
+    keep_cstr(c_body)
+
+    match tu_opt {
+        .Some(t) => if err == 0 {
+            .Some(TranslationUnit { raw: t })
+        } else {
+            Libclang.dispose_translation_unit(t)
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn keep_cstr(_s: std.ffi.CStr) {}
 
 priv fn keep_cstrs(_v: Vec<std.ffi.CStr>) {}
 

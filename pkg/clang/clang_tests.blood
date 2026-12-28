@@ -13,6 +13,8 @@ test "libclang struct sizes match LP64 C ABI" {
     assert std.mem.align_of<CxCursorList>() == 8
     assert std.mem.size_of<CxMacroToken>() == 24
     assert std.mem.align_of<CxMacroToken>() == 8
+    assert std.mem.size_of<CxMacroEval>() == 40
+    assert std.mem.align_of<CxMacroEval>() == 8
     assert std.mem.size_of<CxIndex>() == 8
     assert std.mem.size_of<Option<CxIndex>>() == 16
     assert std.mem.size_of<Option<CxTranslationUnit>>() == 16
@@ -270,5 +272,59 @@ test "libclang captures element qualifiers on fixed array parameters" {
             }
         }
         assert saw_fn
+    }
+}
+
+test "libclang probes multi-token #define expressions and rejects non-constant macros" {
+    provide { Libclang, std.mem.Arena, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_macro_probe")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let header = std.path.join(dir.path(), "macros.h")
+        let src = "#include <stddef.h>\n#include <stdint.h>\n#include <wchar.h>\n#define BASE_MASK (1U << 4)\n#define SHIFT_A (1 << 8)\n#define COMBINED (BASE_MASK | SHIFT_A)\n#define U64_ERR (0ULL - 2)\n#define NEG_EXPR (-(10 + 5))\n#define CHAR_CH 'A'\n#define FLT_HALF (3.0 / 2.0)\n#define FLT_WHOLE (1.0 + 2.0)\n#define STR_PART \"1.5\"\n#define STR_FULL STR_PART \".7\"\n#define OVER_VAL 1\n#define OVER_VAL (20 + 2)\nenum ProbeTag { PT_ONE = 11 };\n#define TAG_ALIAS PT_ONE\n#define LOC_LINE __LINE__\n#define LOC_FILE __FILE__\n#define LOC_ALIAS LOC_FILE\n#define LOC_LINE_ALIAS (LOC_LINE + 1)\n#define BAD_INF (1.0 / 0.0)\n#define BAD_NAN (0.0 / 0.0)\n#define BAD_I128 (((__uint128_t)1) << 100)\n#define BAD_WIDE L\"wide\"\n#define BAD_NUL \"ab\\0cd\"\n#define BAD_NULL ((void *)0)\nextern int rt_global;\n#define BAD_RUNTIME (rt_global + 1)\n#define BAD_ATTR __attribute__((unused))\n#define OPEN_PAREN (\n#define TOXIC_ALIAS OPEN_PAREN\n"
+        std.sys.write_text(header, src)?
+
+        let unit = translate_header(header, ParseOptions {
+            clang_args: ["-std=gnu11"],
+            skip_function_bodies: true,
+            include_macros: true,
+            probe_macros: true,
+        })?
+
+        let consts = Map.new<str, bindgen.ir.ConstantValue>()
+        for id in unit.top_decls {
+            let d = unit.decls[id.index()]
+            if d.kind is .Constant(cv) {
+                if d.name is .Some(n) {
+                    consts.insert(n.clone(), cv.clone())
+                }
+            }
+        }
+
+        assert consts.lookup("BASE_MASK") is .Some(.Unsigned(16))
+        assert consts.lookup("SHIFT_A") is .Some(.Signed(256))
+        assert consts.lookup("COMBINED") is .Some(.Unsigned(272))
+        assert consts.lookup("U64_ERR") is .Some(.Unsigned(18446744073709551614))
+        assert consts.lookup("NEG_EXPR") is .Some(.Signed(-15))
+        assert consts.lookup("CHAR_CH") is .Some(.Signed(65))
+        assert consts.lookup("OVER_VAL") is .Some(.Signed(22))
+        assert consts.lookup("TAG_ALIAS") is .Some(.Signed(11))
+        assert consts.lookup("STR_FULL") is .Some(.Str(sf)) && sf == "1.5.7"
+        assert consts.lookup("FLT_HALF") is .Some(.Float(fh)) && fh == "1.5"
+        assert consts.lookup("FLT_WHOLE") is .Some(.Float(fw)) && fw == "3.0"
+
+        assert consts.lookup("LOC_LINE") is .None
+        assert consts.lookup("LOC_FILE") is .None
+        assert consts.lookup("LOC_ALIAS") is .None
+        assert consts.lookup("LOC_LINE_ALIAS") is .None
+        assert consts.lookup("BAD_INF") is .None
+        assert consts.lookup("BAD_NAN") is .None
+        assert consts.lookup("BAD_I128") is .None
+        assert consts.lookup("BAD_WIDE") is .None
+        assert consts.lookup("BAD_NUL") is .None
+        assert consts.lookup("BAD_NULL") is .None
+        assert consts.lookup("BAD_RUNTIME") is .None
+        assert consts.lookup("BAD_ATTR") is .None
+        assert consts.lookup("TOXIC_ALIAS") is .None
     }
 }

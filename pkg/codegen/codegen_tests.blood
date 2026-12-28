@@ -1026,3 +1026,128 @@ test "emit_wrappers emits static inline, extern globals, and --variadic C shims 
     assert wrapped.manifest_snippet.contains("\"native/wrappers.c\"")
     assert wrapped.manifest_snippet.contains("\"-std=gnu11\"")
 }
+
+test "codegen deduplicates self-shadowing enum macros and emits constant + roundtrip checks" {
+    let unit = bindgen.ir.TranslationUnit.new("m4.h")
+    let origin = sample_origin(mut unit)
+
+    let i32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .I32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "int",
+    })
+    let f64_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .F64 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "double",
+    })
+    let char_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .CharS },
+        layout: .Some(bindgen.ir.AbiLayout { size: 1, align: 1 }),
+        c_spelling: "char",
+    })
+    let cptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: char_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const char *",
+    })
+
+    // Enum Mode with MODE_FAST = 1; plus redundant `#define MODE_FAST MODE_FAST` (same name & value)
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("Mode"),
+        usr: "c:@E@Mode",
+        origin,
+        doc: .None,
+        kind: .Enum(bindgen.ir.EnumDecl {
+            is_definition: true,
+            underlying_ty: .Some(i32_ty),
+            layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+            constants: [
+                bindgen.ir.EnumConstant {
+                    name: "MODE_FAST",
+                    signed_val: 1,
+                    unsigned_val: 1,
+                    is_unsigned: false,
+                },
+            ],
+        }),
+    }, true)
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("MODE_FAST"),
+        usr: "c:m4.h@macro@MODE_FAST",
+        origin,
+        doc: .None,
+        kind: .Constant(.Signed(1)),
+    }, true)
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("M_MASK"),
+        usr: "c:m4.h@macro@M_MASK",
+        origin,
+        doc: .None,
+        kind: .Constant(.Unsigned(272)),
+    }, true)
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("M_HALF"),
+        usr: "c:m4.h@macro@M_HALF",
+        origin,
+        doc: .None,
+        kind: .Constant(.Float("1.5")),
+    }, true)
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("M_BANNER"),
+        usr: "c:m4.h@macro@M_BANNER",
+        origin,
+        doc: .None,
+        kind: .Constant(.Str("ok\x1b")),
+    }, true)
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("FlatPair"),
+        usr: "c:@S@FlatPair",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("count"), ty: i32_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+                bindgen.ir.RecordField { name: .Some("ratio"), ty: f64_ty, offset_bits: 64, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, true)
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("PtrBox"),
+        usr: "c:@S@PtrBox",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("tag"), ty: i32_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+                bindgen.ir.RecordField { name: .Some("label"), ty: cptr_ty, offset_bits: 64, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, true)
+
+    let bundle = generate(unit, EmitConfig { c_header_include: "m4.h" })
+    assert bundle.blood_source.contains("pub const MODE_FAST: Mode = Mode { raw: 1 }")
+    assert !bundle.blood_source.contains("MODE_FAST_2")
+    assert bundle.blood_source.contains("pub const M_BANNER: str = \"ok\\x1b\"")
+    assert bundle.verify_c_source.contains("_Static_assert((int32_t)(MODE_FAST) == (int32_t)(1LL)")
+    assert bundle.verify_c_source.contains("_Static_assert((uint64_t)(M_MASK) == 272ULL")
+
+    let rt = generate_roundtrip(unit, EmitConfig { c_header_include: "m4.h" })
+    assert rt.checks_planned >= 6
+    assert rt.c_source.contains("__bg_rt_mutate_rec_")
+    assert rt.blood_source.contains("fn mutate_rec_0(mut p: FlatPair, seed: u32)")
+    assert !rt.blood_source.contains("fn mutate_rec_1(")
+    assert rt.blood_source.contains("fn check_val_rec_1(move got: PtrBox, seed: u32)")
+    assert rt.blood_source.contains("fn get_f64(")
+    assert rt.blood_source.contains("fn get_str(")
+}

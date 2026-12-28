@@ -19,7 +19,7 @@ blood build bindgen.cli.main -o ./blood-bindgen
   --slice "ZSTD_decompress.dst" \
   --slice "ZSTD_decompress.src" \
   --slice "ZSTD_getFrameContentSize.src" \
-  --verify \
+  --verify-roundtrip \
   --verify-blood examples/zstd/src/layout_tests.blood \
   -o examples/zstd/src/bindings.blood
 ```

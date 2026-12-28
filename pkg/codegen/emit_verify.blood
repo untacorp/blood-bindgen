@@ -1,11 +1,43 @@
-/// Emits dual C11 and Blood ABI layout verification harnesses (`sizeof`, `alignof`, `offsetof`).
+/// Emits dual C11 and Blood ABI layout verification harnesses (`sizeof`, `alignof`, `offsetof`)
+/// plus optional runtime C <-> Blood roundtrip probes.
 namespace bindgen.codegen
 
+pub struct RoundtripBundle {
+    pub c_source: str
+    pub blood_source: str
+    pub checks_planned: u64
+}
+
+priv fn c_fixed_int_for_repr(repr_ty: str) -> str {
+    match repr_ty {
+        "i8" => "int8_t"
+        "u8" => "uint8_t"
+        "i16" => "int16_t"
+        "u16" => "uint16_t"
+        "i32" => "int32_t"
+        "u32" => "uint32_t"
+        "i64" => "int64_t"
+        "u64" => "uint64_t"
+        _ => "int64_t"
+    }
+}
+
+priv fn format_c_int64_literal(raw: str, is_unsigned: bool) -> str {
+    if is_unsigned {
+        return "${raw}ULL"
+    }
+    if raw == "-9223372036854775808" {
+        return "(-9223372036854775807LL - 1)"
+    }
+    "${raw}LL"
+}
+
 /// Emits a C11 program using `_Static_assert` against the original C header to verify that
-/// the IR's recorded `sizeof`, `_Alignof`, and `offsetof` values match the host C compiler.
+/// the IR's recorded `sizeof`, `_Alignof`, `offsetof`, and integer/enum constant values
+/// match the host C compiler.
 pub fn render_verify_c(plan: PlannedUnit) -> str {
     let out = std.text.Builder.with_capacity(2048)
-    out.push_str("/* Auto-generated C11 ABI layout verification harness */\n")
+    out.push_str("/* Auto-generated C11 ABI layout and constant verification harness */\n")
     out.push_str("#include <stddef.h>\n")
     out.push_str("#include <stdint.h>\n")
     if plan.config.c_header_include.len() > 0 {
@@ -17,6 +49,12 @@ pub fn render_verify_c(plan: PlannedUnit) -> str {
         if e.layout is .Some(l) && e.c_type_spelling.len() > 0 {
             out.push_str("_Static_assert(sizeof(${e.c_type_spelling}) == ${l.size}, \"enum ${e.c_name}: size mismatch\");\n")
             out.push_str("_Static_assert(_Alignof(${e.c_type_spelling}) == ${l.align}, \"enum ${e.c_name}: align mismatch\");\n")
+        }
+        let c_int_ty = c_fixed_int_for_repr(e.repr_ty)
+        let is_u = e.repr_ty.starts_with("u")
+        for ec in e.constants {
+            let c_lit = format_c_int64_literal(ec.literal, is_u)
+            out.push_str("_Static_assert((${c_int_ty})(${ec.c_name}) == (${c_int_ty})(${c_lit}), \"enum ${ec.c_name}: value mismatch\");\n")
         }
     }
 
@@ -44,6 +82,19 @@ pub fn render_verify_c(plan: PlannedUnit) -> str {
                     out.push_str("_Static_assert(offsetof(${r.c_type_spelling}, ${f.c_name}) == ${f.offset_bytes}, \"union ${r.c_name}.${f.c_name}: offset mismatch\");\n")
                 }
             }
+        }
+    }
+
+    for c in plan.constants {
+        if c.c_name.len() == 0 {
+            continue
+        }
+        if c.blood_ty == "i64" {
+            let c_lit = format_c_int64_literal(c.value_expr, false)
+            out.push_str("#ifdef ${c.c_name}\n_Static_assert((int64_t)(${c.c_name}) == ${c_lit}, \"const ${c.c_name}: signed value mismatch\");\n#endif\n")
+        } else if c.blood_ty == "u64" {
+            let c_lit = format_c_int64_literal(c.value_expr, true)
+            out.push_str("#ifdef ${c.c_name}\n_Static_assert((uint64_t)(${c.c_name}) == ${c_lit}, \"const ${c.c_name}: unsigned value mismatch\");\n#endif\n")
         }
     }
 
@@ -85,4 +136,750 @@ pub fn render_verify_blood(plan: PlannedUnit) -> str {
 
     out.push_str("}\n")
     out.finish()
+}
+
+priv struct RtFieldProbe {
+    c_name: str
+    blood_ty: str
+    c_val_ty: str
+}
+
+priv enum RtRecMode {
+    Handle
+    OpaquePadded { size: u64 }
+    SizeofOnly { size: u64 }
+    Composite {
+        is_union: bool
+        allow_mut: bool
+        scalar_fields: Vec<RtFieldProbe>
+    }
+}
+
+priv struct RtRecProbe {
+    idx: u64
+    blood_name: str
+    c_type_spelling: str
+    mode: RtRecMode
+}
+
+priv struct RtEnumProbe {
+    idx: u64
+    blood_name: str
+    c_type_spelling: str
+}
+
+priv struct RtScalarCheck {
+    c_expr: str
+    blood_expr: str
+}
+
+priv fn scalar_probe_c_type(blood_ty: str) -> Option<str> {
+    match blood_ty {
+        "i8" => .Some("int8_t")
+        "u8" => .Some("uint8_t")
+        "i16" => .Some("int16_t")
+        "u16" => .Some("uint16_t")
+        "i32" => .Some("int32_t")
+        "u32" => .Some("uint32_t")
+        "i64" => .Some("int64_t")
+        "u64" => .Some("uint64_t")
+        "bool" => .Some("uint8_t")
+        "f32" => .Some("float")
+        "f64" => .Some("double")
+        "std.ffi.CLong" => .Some("long")
+        "std.ffi.CULong" => .Some("unsigned long")
+        "std.ffi.CSize" => .Some("size_t")
+        "std.ffi.CSsize" => .Some("ptrdiff_t")
+        _ => .None
+    }
+}
+
+priv fn is_ascii_ident_rt(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (i > 0 && b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_fixed_array_elem(ty_str: str) -> Option<str> {
+    if !ty_str.starts_with("[") || !ty_str.ends_with("]") {
+        return .None
+    }
+    let inner = ty_str[1..ty_str.len() - 1]
+    let pos = inner.find("; ") catch {
+        std.NotFound => return .None
+    }
+    .Some(inner[0..pos].trim())
+}
+
+priv fn has_target_sized_int_str(ty_str: str) -> bool {
+    ty_str.contains("std.ffi.CLong")
+        || ty_str.contains("std.ffi.CULong")
+        || ty_str.contains("std.ffi.CSize")
+        || ty_str.contains("std.ffi.CSsize")
+}
+
+priv fn collect_ty_ref_records(
+    ty_str: str,
+    rec_by_name: Map<str, u64>,
+    typedef_by_name: Map<str, str>,
+    mut out_rec_ids: Vec<u64>,
+    mut saw_target_int: bool,
+    depth: u64,
+) {
+    if depth > 8 {
+        return
+    }
+    if has_target_sized_int_str(ty_str) {
+        saw_target_int = true
+    }
+    let start: u64 = 0
+    let in_tok = false
+    for i in 0..=ty_str.len() {
+        let is_ident = if i < ty_str.len() {
+            let b = ty_str.byte(i)
+            (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (b >= '0' && b <= '9')
+        } else {
+            false
+        }
+        if is_ident && !in_tok {
+            start = i
+            in_tok = true
+        } else if !is_ident && in_tok {
+            in_tok = false
+            let tok = ty_str[start..i]
+            if rec_by_name.lookup(tok) is .Some(rid) {
+                out_rec_ids.push(rid)
+            } else if typedef_by_name.lookup(tok) is .Some(td_target) {
+                collect_ty_ref_records(td_target, rec_by_name, typedef_by_name, mut out_rec_ids, mut saw_target_int, depth + 1)
+            }
+        }
+    }
+}
+
+priv fn record_direct_deps(
+    r_idx: u64,
+    plan: PlannedUnit,
+    rec_by_name: Map<str, u64>,
+    typedef_by_name: Map<str, str>,
+) -> (Vec<u64>, bool) {
+    let deps: Vec<u64> = []
+    let saw_ti = false
+    if r_idx < plan.records.len() {
+        match plan.records[r_idx].kind {
+            .Struct { fields, .. } | .Union { fields, .. } => {
+                for f in fields {
+                    collect_ty_ref_records(f.blood_ty, rec_by_name, typedef_by_name, mut deps, mut saw_ti, 0)
+                }
+            }
+            .OpaqueHandle | .OpaquePaddedStruct { .. } => {}
+        }
+    }
+    (deps, saw_ti)
+}
+
+priv fn record_can_reach(start_idx: u64, target_idx: u64, dep_graph: view Vec<Vec<u64>>) -> bool {
+    let visited = Set.new<u64>()
+    let stack: Vec<u64> = []
+    for nxt in dep_graph[start_idx] {
+        stack.push(nxt)
+    }
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { std.NotFound => break }
+        if cur == target_idx {
+            return true
+        }
+        if visited.insert(cur) {
+            for nxt in dep_graph[cur] {
+                if !visited.contains(nxt) {
+                    stack.push(nxt)
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Blood `0.0.25` rejects `extern service` signatures crossing any `@repr(C)` record whose
+/// reachable type graph contains both a pointer/callback cycle and target-sized C integers
+/// (`CLong`, `CULong`, `CSize`, `CSsize`).
+priv fn record_reaches_target_int_cycle(
+    start_idx: u64,
+    dep_graph: view Vec<Vec<u64>>,
+    direct_ti: view Vec<bool>,
+) -> bool {
+    let visited = Set.new<u64>()
+    let stack: Vec<u64> = [start_idx]
+    let has_cycle = false
+    let has_ti = false
+    while stack.len() > 0 {
+        let cur = stack.pop() catch { std.NotFound => break }
+        if !visited.insert(cur) {
+            continue
+        }
+        if direct_ti[cur] {
+            has_ti = true
+        }
+        if record_can_reach(cur, cur, dep_graph) {
+            has_cycle = true
+        }
+        for nxt in dep_graph[cur] {
+            if !visited.contains(nxt) {
+                stack.push(nxt)
+            }
+        }
+    }
+    has_cycle && has_ti
+}
+
+priv fn field_cross_capabilities(
+    ty_str: str,
+    handle_names: Set<str>,
+    rec_by_name: Map<str, u64>,
+    typedef_by_name: Map<str, str>,
+    plan: PlannedUnit,
+    depth: u64,
+) -> (bool, bool) {
+    if depth > 8 {
+        return (false, false)
+    }
+    if ty_str.starts_with("Option<") {
+        return (false, false)
+    }
+    if ty_str.contains("std.ffi.Ptr<") || ty_str.contains("std.ffi.MutPtr<") || ty_str.contains("std.ffi.CFn<") {
+        return (true, false)
+    }
+    if handle_names.contains(ty_str) {
+        return (true, false)
+    }
+    if parse_fixed_array_elem(ty_str) is .Some(elem_ty) {
+        return field_cross_capabilities(elem_ty, handle_names, rec_by_name, typedef_by_name, plan, depth + 1)
+    }
+    if typedef_by_name.lookup(ty_str) is .Some(target_ty) {
+        return field_cross_capabilities(target_ty, handle_names, rec_by_name, typedef_by_name, plan, depth + 1)
+    }
+    if rec_by_name.lookup(ty_str) is .Some(r_idx) {
+        if r_idx < plan.records.len() {
+            return record_cross_capabilities(plan.records[r_idx], handle_names, rec_by_name, typedef_by_name, plan, depth + 1)
+        }
+    }
+    (true, true)
+}
+
+priv fn record_cross_capabilities(
+    r: view EmittedRecord,
+    handle_names: Set<str>,
+    rec_by_name: Map<str, u64>,
+    typedef_by_name: Map<str, str>,
+    plan: PlannedUnit,
+    depth: u64,
+) -> (bool, bool) {
+    match r.kind {
+        .OpaqueHandle => (false, false)
+        .OpaquePaddedStruct { layout, .. } => {
+            if layout.size == 0 { (false, false) } else { (true, true) }
+        }
+        .Struct { layout, fields } | .Union { layout, fields } => {
+            if layout.size == 0 {
+                return (false, false)
+            }
+            let allow_val = true
+            let allow_mut = true
+            for f in fields {
+                let caps = field_cross_capabilities(f.blood_ty, handle_names, rec_by_name, typedef_by_name, plan, depth + 1)
+                if !caps.0 {
+                    allow_val = false
+                }
+                if !caps.1 {
+                    allow_mut = false
+                }
+            }
+            (allow_val, allow_mut)
+        }
+    }
+}
+
+priv fn scalar_init_expr_c(f: view RtFieldProbe, field_idx: u64) -> str {
+    let n = field_idx + 1
+    match f.blood_ty {
+        "bool" => "(uint8_t)((__seed + ${n}u) & 1u)"
+        "f32" => "(float)(1.25f + (float)${n}u * 0.5f + (float)(__seed & 7u))"
+        "f64" => "(double)(2.5 + (double)${n}u * 0.25 + (double)(__seed & 7u))"
+        _ => "(${f.c_val_ty})((__seed & 0x3Fu) + ${n}u)"
+    }
+}
+
+priv fn append_c_composite_fns(
+    mut out: std.text.Builder,
+    rec: view RtRecProbe,
+    is_union: bool,
+    allow_mut: bool,
+    fields: view Vec<RtFieldProbe>,
+) {
+    let cty = rec.c_type_spelling
+    let limit = if is_union && fields.len() > 1 { 1u64 } else { fields.len() }
+    out.push_str("static ${cty} __bg_rt_fill_${rec.idx}(uint32_t __seed) {\n")
+    out.push_str("    ${cty} __v;\n")
+    out.push_str("    memset(&__v, 0, sizeof(__v));\n")
+    if limit == 0 {
+        out.push_str("    (void)__seed;\n")
+    }
+    for i in 0..limit {
+        let f = fields[i]
+        out.push_str("    {\n")
+        out.push_str("        ${f.c_val_ty} __fv = ${scalar_init_expr_c(f, i)};\n")
+        out.push_str("        memcpy((char *)&__v + offsetof(${cty}, ${f.c_name}), &__fv, sizeof(__fv));\n")
+        out.push_str("    }\n")
+    }
+    out.push_str("    return __v;\n")
+    out.push_str("}\n")
+    out.push_str("${cty} __bg_rt_make_rec_${rec.idx}(uint32_t __seed) { return __bg_rt_fill_${rec.idx}(__seed); }\n")
+    out.push_str("uint8_t __bg_rt_check_borrow_rec_${rec.idx}(const ${cty} *__got, uint32_t __seed) {\n")
+    out.push_str("    ${cty} __exp = __bg_rt_fill_${rec.idx}(__seed);\n")
+    if limit == 0 {
+        out.push_str("    (void)__got;\n")
+    }
+    for i in 0..limit {
+        let f = fields[i]
+        out.push_str("    if (memcmp((const char *)__got + offsetof(${cty}, ${f.c_name}), (const char *)&__exp + offsetof(${cty}, ${f.c_name}), sizeof(${f.c_val_ty})) != 0) return 0;\n")
+    }
+    out.push_str("    return 1;\n")
+    out.push_str("}\n")
+    out.push_str("uint8_t __bg_rt_check_val_rec_${rec.idx}(${cty} __got, uint32_t __seed) {\n")
+    out.push_str("    return __bg_rt_check_borrow_rec_${rec.idx}(&__got, __seed);\n")
+    out.push_str("}\n")
+    if allow_mut {
+        out.push_str("void __bg_rt_mutate_rec_${rec.idx}(${cty} *__p, uint32_t __seed) {\n")
+        out.push_str("    *__p = __bg_rt_fill_${rec.idx}(__seed);\n")
+        out.push_str("}\n")
+    }
+    out.push_str("\n")
+}
+
+/// Renders a paired C <-> Blood runtime ABI roundtrip probe bundle covering constants,
+/// enums, opaque handle null niches, `@repr(C)` structs/unions, and C callbacks.
+pub fn render_roundtrip_bundle(plan: PlannedUnit) -> RoundtripBundle {
+    let handle_names = Set.new<str>()
+    let rec_by_name = Map.new<str, u64>()
+    let typedef_by_name = Map.new<str, str>()
+    for td in plan.typedefs {
+        typedef_by_name.insert(td.blood_name.clone(), td.target_blood_ty.clone())
+    }
+    for i in 0..plan.records.len() {
+        let r = plan.records[i]
+        rec_by_name.insert(r.blood_name.clone(), i)
+        if r.kind is .OpaqueHandle {
+            let _ = handle_names.insert(r.blood_name.clone())
+        }
+    }
+
+    let rec_probes: Vec<RtRecProbe> = []
+    let dep_graph: Vec<Vec<u64>> = []
+    let direct_ti: Vec<bool> = []
+    for i in 0..plan.records.len() {
+        let pair = record_direct_deps(i, plan, rec_by_name, typedef_by_name)
+        dep_graph.push(pair.0)
+        direct_ti.push(pair.1)
+    }
+
+    let has_any_handle = false
+    for i in 0..plan.records.len() {
+        let r = plan.records[i]
+        if r.c_type_spelling.len() == 0 {
+            continue
+        }
+        match r.kind {
+            .OpaqueHandle => {
+                has_any_handle = true
+                rec_probes.push(RtRecProbe {
+                    idx: i,
+                    blood_name: r.blood_name.clone(),
+                    c_type_spelling: r.c_type_spelling.clone(),
+                    mode: .Handle,
+                })
+            }
+            .OpaquePaddedStruct { layout, .. } => {
+                if layout.size > 0 {
+                    rec_probes.push(RtRecProbe {
+                        idx: i,
+                        blood_name: r.blood_name.clone(),
+                        c_type_spelling: r.c_type_spelling.clone(),
+                        mode: .OpaquePadded { size: layout.size },
+                    })
+                }
+            }
+            .Struct { layout, fields } => {
+                let caps = record_cross_capabilities(r, handle_names, rec_by_name, typedef_by_name, plan, 0)
+                if !caps.0 {
+                    continue
+                }
+                if record_reaches_target_int_cycle(i, dep_graph, direct_ti) {
+                    if layout.size > 0 {
+                        rec_probes.push(RtRecProbe {
+                            idx: i,
+                            blood_name: r.blood_name.clone(),
+                            c_type_spelling: r.c_type_spelling.clone(),
+                            mode: .SizeofOnly { size: layout.size },
+                        })
+                    }
+                    continue
+                }
+                let sfields: Vec<RtFieldProbe> = []
+                for f in fields {
+                    if is_ascii_ident_rt(f.c_name) {
+                        if scalar_probe_c_type(f.blood_ty) is .Some(cty) {
+                            sfields.push(RtFieldProbe {
+                                c_name: f.c_name.clone(),
+                                blood_ty: f.blood_ty.clone(),
+                                c_val_ty: cty,
+                            })
+                        }
+                    }
+                }
+                rec_probes.push(RtRecProbe {
+                    idx: i,
+                    blood_name: r.blood_name.clone(),
+                    c_type_spelling: r.c_type_spelling.clone(),
+                    mode: .Composite {
+                        is_union: false,
+                        allow_mut: caps.1,
+                        scalar_fields: sfields,
+                    },
+                })
+            }
+            .Union { layout, fields } => {
+                let caps = record_cross_capabilities(r, handle_names, rec_by_name, typedef_by_name, plan, 0)
+                if !caps.0 {
+                    continue
+                }
+                if record_reaches_target_int_cycle(i, dep_graph, direct_ti) {
+                    if layout.size > 0 {
+                        rec_probes.push(RtRecProbe {
+                            idx: i,
+                            blood_name: r.blood_name.clone(),
+                            c_type_spelling: r.c_type_spelling.clone(),
+                            mode: .SizeofOnly { size: layout.size },
+                        })
+                    }
+                    continue
+                }
+                let sfields: Vec<RtFieldProbe> = []
+                for f in fields {
+                    if is_ascii_ident_rt(f.c_name) {
+                        if scalar_probe_c_type(f.blood_ty) is .Some(cty) {
+                            sfields.push(RtFieldProbe {
+                                c_name: f.c_name.clone(),
+                                blood_ty: f.blood_ty.clone(),
+                                c_val_ty: cty,
+                            })
+                            break
+                        }
+                    }
+                }
+                rec_probes.push(RtRecProbe {
+                    idx: i,
+                    blood_name: r.blood_name.clone(),
+                    c_type_spelling: r.c_type_spelling.clone(),
+                    mode: .Composite {
+                        is_union: true,
+                        allow_mut: caps.1,
+                        scalar_fields: sfields,
+                    },
+                })
+            }
+        }
+    }
+
+    let enum_probes: Vec<RtEnumProbe> = []
+    let i64_checks: Vec<RtScalarCheck> = []
+    let u64_checks: Vec<RtScalarCheck> = []
+    let f64_checks: Vec<RtScalarCheck> = []
+    let str_checks: Vec<RtScalarCheck> = []
+
+    for i in 0..plan.enums.len() {
+        let e = plan.enums[i]
+        if e.c_type_spelling.len() > 0 {
+            enum_probes.push(RtEnumProbe {
+                idx: i,
+                blood_name: e.blood_name.clone(),
+                c_type_spelling: e.c_type_spelling.clone(),
+            })
+        }
+        let is_u = e.repr_ty.starts_with("u")
+        for ec in e.constants {
+            if is_u {
+                u64_checks.push(RtScalarCheck {
+                    c_expr: "(uint64_t)(${ec.c_name})",
+                    blood_expr: "${ec.blood_name}.raw.to_u64()",
+                })
+            } else {
+                i64_checks.push(RtScalarCheck {
+                    c_expr: "(int64_t)(${ec.c_name})",
+                    blood_expr: "${ec.blood_name}.raw.to_i64()",
+                })
+            }
+        }
+    }
+
+    for c in plan.constants {
+        if c.c_name.len() == 0 {
+            continue
+        }
+        if c.blood_ty == "i64" {
+            i64_checks.push(RtScalarCheck {
+                c_expr: "(int64_t)(${c.c_name})",
+                blood_expr: c.blood_name.clone(),
+            })
+        } else if c.blood_ty == "u64" {
+            u64_checks.push(RtScalarCheck {
+                c_expr: "(uint64_t)(${c.c_name})",
+                blood_expr: c.blood_name.clone(),
+            })
+        } else if c.blood_ty == "f64" {
+            f64_checks.push(RtScalarCheck {
+                c_expr: "(double)(${c.c_name})",
+                blood_expr: c.blood_name.clone(),
+            })
+        } else if c.blood_ty == "str" {
+            str_checks.push(RtScalarCheck {
+                c_expr: "(const char *)(${c.c_name})",
+                blood_expr: c.blood_name.clone(),
+            })
+        }
+    }
+
+    // Build `roundtrip_probe.c`
+    let c_out = std.text.Builder.with_capacity(4096)
+    c_out.push_str("/* Auto-generated C <-> Blood runtime ABI roundtrip probe */\n")
+    c_out.push_str("#include <stddef.h>\n")
+    c_out.push_str("#include <stdint.h>\n")
+    c_out.push_str("#include <stdbool.h>\n")
+    c_out.push_str("#include <string.h>\n")
+    if plan.config.c_header_include.len() > 0 {
+        c_out.push_str("#include \"${plan.config.c_header_include}\"\n")
+    }
+    c_out.push_str("\n")
+    c_out.push_str("int32_t __bg_rt_call_cb(int32_t (*cb)(int32_t, int32_t), int32_t a, int32_t b) {\n")
+    c_out.push_str("    return cb ? cb(a, b) : 0;\n")
+    c_out.push_str("}\n\n")
+
+    if has_any_handle {
+        c_out.push_str("const void *__bg_rt_echo_ptr(const void *p) { return p; }\n")
+        c_out.push_str("uint8_t __bg_rt_is_null_ptr(const void *p) { return p == NULL ? 1 : 0; }\n\n")
+    }
+
+    if i64_checks.len() > 0 {
+        c_out.push_str("int64_t __bg_rt_get_i64(uint64_t idx) {\n    switch (idx) {\n")
+        for i in 0..i64_checks.len() {
+            c_out.push_str("        case ${i}ULL: return ${i64_checks[i].c_expr};\n")
+        }
+        c_out.push_str("        default: return 0;\n    }\n}\n\n")
+    }
+    if u64_checks.len() > 0 {
+        c_out.push_str("uint64_t __bg_rt_get_u64(uint64_t idx) {\n    switch (idx) {\n")
+        for i in 0..u64_checks.len() {
+            c_out.push_str("        case ${i}ULL: return ${u64_checks[i].c_expr};\n")
+        }
+        c_out.push_str("        default: return 0;\n    }\n}\n\n")
+    }
+    if f64_checks.len() > 0 {
+        c_out.push_str("double __bg_rt_get_f64(uint64_t idx) {\n    switch (idx) {\n")
+        for i in 0..f64_checks.len() {
+            c_out.push_str("        case ${i}ULL: return ${f64_checks[i].c_expr};\n")
+        }
+        c_out.push_str("        default: return 0.0;\n    }\n}\n\n")
+    }
+    if str_checks.len() > 0 {
+        c_out.push_str("const char *__bg_rt_get_str(uint64_t idx) {\n    switch (idx) {\n")
+        for i in 0..str_checks.len() {
+            c_out.push_str("        case ${i}ULL: return ${str_checks[i].c_expr};\n")
+        }
+        c_out.push_str("        default: return \"\";\n    }\n}\n\n")
+    }
+
+    for ep in enum_probes {
+        c_out.push_str("${ep.c_type_spelling} __bg_rt_echo_enum_${ep.idx}(${ep.c_type_spelling} v) { return v; }\n")
+    }
+    if enum_probes.len() > 0 {
+        c_out.push_str("\n")
+    }
+
+    for rec in rec_probes {
+        match rec.mode {
+            .Handle => {}
+            .SizeofOnly { .. } => {
+                c_out.push_str("uint64_t __bg_rt_sizeof_rec_${rec.idx}(void) { return (uint64_t)sizeof(${rec.c_type_spelling}); }\n\n")
+            }
+            .OpaquePadded { .. } => {
+                c_out.push_str("uint64_t __bg_rt_sizeof_rec_${rec.idx}(void) { return (uint64_t)sizeof(${rec.c_type_spelling}); }\n")
+                c_out.push_str("${rec.c_type_spelling} __bg_rt_make_rec_${rec.idx}(void) { ${rec.c_type_spelling} v; memset(&v, 0, sizeof(v)); return v; }\n")
+                c_out.push_str("${rec.c_type_spelling} __bg_rt_echo_rec_${rec.idx}(${rec.c_type_spelling} v) { return v; }\n\n")
+            }
+            .Composite { is_union, allow_mut, scalar_fields } => {
+                append_c_composite_fns(mut c_out, rec, is_union, allow_mut, scalar_fields)
+            }
+        }
+    }
+
+    // Build `roundtrip_tests.blood`
+    let b_out = std.text.Builder.with_capacity(4096)
+    b_out.push_str("/// Auto-generated C <-> Blood runtime ABI roundtrip verification tests.\n")
+    b_out.push_str("namespace ${plan.config.namespace_name}\n\n")
+    b_out.push_str("pub extern service __BgRoundtrip {\n")
+    b_out.push_str("    fn call_cb(cb: fn(i32, i32) -> i32, a: i32, b: i32) -> i32 = \"__bg_rt_call_cb\"\n")
+    if i64_checks.len() > 0 {
+        b_out.push_str("    fn get_i64(idx: u64) -> i64 = \"__bg_rt_get_i64\"\n")
+    }
+    if u64_checks.len() > 0 {
+        b_out.push_str("    fn get_u64(idx: u64) -> u64 = \"__bg_rt_get_u64\"\n")
+    }
+    if f64_checks.len() > 0 {
+        b_out.push_str("    fn get_f64(idx: u64) -> f64 = \"__bg_rt_get_f64\"\n")
+    }
+    if str_checks.len() > 0 {
+        b_out.push_str("    fn get_str(idx: u64) -> Option<std.ffi.CStr> = \"__bg_rt_get_str\"\n")
+    }
+    for ep in enum_probes {
+        b_out.push_str("    fn echo_enum_${ep.idx}(v: ${ep.blood_name}) -> ${ep.blood_name} = \"__bg_rt_echo_enum_${ep.idx}\"\n")
+    }
+    for rec in rec_probes {
+        match rec.mode {
+            .Handle => {
+                b_out.push_str("    fn echo_handle_${rec.idx}(h: Option<${rec.blood_name}>) -> Option<${rec.blood_name}> = \"__bg_rt_echo_ptr\"\n")
+                b_out.push_str("    fn is_null_handle_${rec.idx}(h: Option<${rec.blood_name}>) -> u8 = \"__bg_rt_is_null_ptr\"\n")
+            }
+            .SizeofOnly { .. } => {
+                b_out.push_str("    fn sizeof_rec_${rec.idx}() -> u64 = \"__bg_rt_sizeof_rec_${rec.idx}\"\n")
+            }
+            .OpaquePadded { .. } => {
+                b_out.push_str("    fn sizeof_rec_${rec.idx}() -> u64 = \"__bg_rt_sizeof_rec_${rec.idx}\"\n")
+                b_out.push_str("    fn make_rec_${rec.idx}() -> ${rec.blood_name} = \"__bg_rt_make_rec_${rec.idx}\"\n")
+                b_out.push_str("    fn echo_rec_${rec.idx}(move v: ${rec.blood_name}) -> ${rec.blood_name} = \"__bg_rt_echo_rec_${rec.idx}\"\n")
+            }
+            .Composite { allow_mut, .. } => {
+                b_out.push_str("    fn make_rec_${rec.idx}(seed: u32) -> ${rec.blood_name} = \"__bg_rt_make_rec_${rec.idx}\"\n")
+                b_out.push_str("    fn check_borrow_rec_${rec.idx}(got: ${rec.blood_name}, seed: u32) -> u8 = \"__bg_rt_check_borrow_rec_${rec.idx}\"\n")
+                b_out.push_str("    fn check_val_rec_${rec.idx}(move got: ${rec.blood_name}, seed: u32) -> u8 = \"__bg_rt_check_val_rec_${rec.idx}\"\n")
+                if allow_mut {
+                    b_out.push_str("    fn mutate_rec_${rec.idx}(mut p: ${rec.blood_name}, seed: u32) = \"__bg_rt_mutate_rec_${rec.idx}\"\n")
+                }
+            }
+        }
+    }
+    b_out.push_str("}\n\n")
+
+    b_out.push_str("priv fn __bg_rt_cb_impl(__a: i32, __b: i32) -> i32 {\n    __a * 3 + __b\n}\n\n")
+    b_out.push_str("test \"runtime C <-> Blood constants, enums, callbacks, and ABI roundtrips\" {\n")
+    b_out.push_str("    provide { __BgRoundtrip } {\n")
+    b_out.push_str("        assert __BgRoundtrip.call_cb(__bg_rt_cb_impl, 7, 5) == 26\n")
+
+    if i64_checks.len() > 0 {
+        b_out.push_str("        {\n            let __want_i64: Vec<i64> = [\n")
+        for chk in i64_checks {
+            b_out.push_str("                ${chk.blood_expr},\n")
+        }
+        b_out.push_str("            ]\n")
+        b_out.push_str("            for __i in 0..__want_i64.len() {\n")
+        b_out.push_str("                assert __BgRoundtrip.get_i64(__i) == __want_i64[__i]\n")
+        b_out.push_str("            }\n        }\n")
+    }
+    if u64_checks.len() > 0 {
+        b_out.push_str("        {\n            let __want_u64: Vec<u64> = [\n")
+        for chk in u64_checks {
+            b_out.push_str("                ${chk.blood_expr},\n")
+        }
+        b_out.push_str("            ]\n")
+        b_out.push_str("            for __i in 0..__want_u64.len() {\n")
+        b_out.push_str("                assert __BgRoundtrip.get_u64(__i) == __want_u64[__i]\n")
+        b_out.push_str("            }\n        }\n")
+    }
+    if f64_checks.len() > 0 {
+        b_out.push_str("        {\n            let __want_f64: Vec<f64> = [\n")
+        for chk in f64_checks {
+            b_out.push_str("                ${chk.blood_expr},\n")
+        }
+        b_out.push_str("            ]\n")
+        b_out.push_str("            for __i in 0..__want_f64.len() {\n")
+        b_out.push_str("                assert __BgRoundtrip.get_f64(__i) - __want_f64[__i] == 0.0\n")
+        b_out.push_str("            }\n        }\n")
+    }
+    if str_checks.len() > 0 {
+        b_out.push_str("        {\n            let __want_str: Vec<str> = [\n")
+        for chk in str_checks {
+            b_out.push_str("                ${chk.blood_expr},\n")
+        }
+        b_out.push_str("            ]\n")
+        b_out.push_str("            for __i in 0..__want_str.len() {\n")
+        b_out.push_str("                match __BgRoundtrip.get_str(__i) {\n")
+        b_out.push_str("                    .Some(__cs) => {\n")
+        b_out.push_str("                        let __s = __cs.to_str() catch { std.Malformed => { assert false; return } }\n")
+        b_out.push_str("                        assert __s == __want_str[__i]\n")
+        b_out.push_str("                    }\n")
+        b_out.push_str("                    .None => assert false\n")
+        b_out.push_str("                }\n")
+        b_out.push_str("            }\n        }\n")
+    }
+
+    for ep in enum_probes {
+        b_out.push_str("        {\n")
+        b_out.push_str("            let __e0 = ${ep.blood_name} { raw: 0 }\n")
+        b_out.push_str("            assert __BgRoundtrip.echo_enum_${ep.idx}(__e0).raw == __e0.raw\n")
+        b_out.push_str("        }\n")
+    }
+
+    for rec in rec_probes {
+        match rec.mode {
+            .Handle => {
+                b_out.push_str("        {\n")
+                b_out.push_str("            assert __BgRoundtrip.is_null_handle_${rec.idx}(.None) == 1u8\n")
+                b_out.push_str("            assert __BgRoundtrip.echo_handle_${rec.idx}(.None) is .None\n")
+                b_out.push_str("        }\n")
+            }
+            .SizeofOnly { size } => {
+                b_out.push_str("        assert __BgRoundtrip.sizeof_rec_${rec.idx}() == ${size}u64\n")
+            }
+            .OpaquePadded { size } => {
+                b_out.push_str("        {\n")
+                b_out.push_str("            assert __BgRoundtrip.sizeof_rec_${rec.idx}() == ${size}u64\n")
+                b_out.push_str("            let __v = __BgRoundtrip.make_rec_${rec.idx}()\n")
+                b_out.push_str("            let _ = __BgRoundtrip.echo_rec_${rec.idx}(move __v)\n")
+                b_out.push_str("        }\n")
+            }
+            .Composite { allow_mut, .. } => {
+                b_out.push_str("        {\n")
+                b_out.push_str("            let __v1 = __BgRoundtrip.make_rec_${rec.idx}(11u32)\n")
+                b_out.push_str("            assert __BgRoundtrip.check_borrow_rec_${rec.idx}(__v1, 11u32) == 1u8\n")
+                b_out.push_str("            assert __BgRoundtrip.check_val_rec_${rec.idx}(move __v1, 11u32) == 1u8\n")
+                if allow_mut {
+                    b_out.push_str("            let __v2 = __BgRoundtrip.make_rec_${rec.idx}(11u32)\n")
+                    b_out.push_str("            __BgRoundtrip.mutate_rec_${rec.idx}(mut __v2, 29u32)\n")
+                    b_out.push_str("            assert __BgRoundtrip.check_borrow_rec_${rec.idx}(__v2, 29u32) == 1u8\n")
+                    b_out.push_str("            assert __BgRoundtrip.check_val_rec_${rec.idx}(move __v2, 29u32) == 1u8\n")
+                }
+                b_out.push_str("        }\n")
+            }
+        }
+    }
+
+    b_out.push_str("    }\n}\n")
+
+    let checks_planned = 1 + i64_checks.len() + u64_checks.len() + f64_checks.len() + str_checks.len() + enum_probes.len() + rec_probes.len()
+    RoundtripBundle {
+        c_source: c_out.finish(),
+        blood_source: b_out.finish(),
+        checks_planned,
+    }
+}
+
+/// Generates a paired runtime C <-> Blood ABI roundtrip probe bundle for `unit` and `config`.
+pub fn generate_roundtrip(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> RoundtripBundle {
+    let plan = plan_unit(unit, config)
+    render_roundtrip_bundle(plan)
 }
