@@ -6,12 +6,18 @@ pub fn generate(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Generat
     let plan = plan_unit(unit, config)
     let blood_source = render_blood_source(plan)
     let manifest_snippet = render_manifest_snippet(plan)
+    let wrap_c_source = if plan.config.emit_wrappers {
+        render_wrap_c(unit, plan)
+    } else {
+        ""
+    }
     let verify_c_source = render_verify_c(plan)
     let verify_blood_source = render_verify_blood(plan)
     GeneratedBundle {
         config: plan.config.clone(),
         blood_source,
         manifest_snippet,
+        wrap_c_source,
         verify_c_source,
         verify_blood_source,
         diagnostics: plan.diagnostics,
@@ -162,8 +168,17 @@ pub fn render_manifest_snippet(plan: PlannedUnit) -> str {
     out.push_str("ffi: Ffi {\n")
     out.push_str("    symbols: [\n")
     if plan.config.manifest_symbol_globs.len() > 0 {
+        let wrap_glob = "${plan.config.wrap_symbol_prefix}*"
+        let wrap_sample = "${plan.config.wrap_symbol_prefix}sym"
+        let wrap_covered = false
         for g in plan.config.manifest_symbol_globs {
             out.push_str("        \"${g}\",\n")
+            if glob_match(g, wrap_sample) {
+                wrap_covered = true
+            }
+        }
+        if plan.wrappers.len() > 0 && !wrap_covered {
+            out.push_str("        \"${wrap_glob}\",\n")
         }
     } else {
         for sym in plan.emitted_symbols {
@@ -171,6 +186,18 @@ pub fn render_manifest_snippet(plan: PlannedUnit) -> str {
         }
     }
     out.push_str("    ]\n")
+
+    let c_sources: Vec<str> = []
+    let seen_srcs = Set.new<str>()
+    for src in plan.config.manifest_link.c_sources {
+        push_unique_str(mut c_sources, mut seen_srcs, src.clone())
+    }
+
+    let c_flags: Vec<str> = []
+    let seen_cflags = Set.new<str>()
+    for cf in plan.config.manifest_link.c_flags {
+        push_unique_str(mut c_flags, mut seen_cflags, cf.clone())
+    }
 
     let libs: Vec<str> = []
     let seen_libs = Set.new<str>()
@@ -195,8 +222,22 @@ pub fn render_manifest_snippet(plan: PlannedUnit) -> str {
     for sd in skipped_dirs {
         out.push_str("    // Note: `${sd}` omitted from `ld_flags` (outside Blood's allowed `-L` prefixes)\n")
     }
-    if libs.len() > 0 || ld_flags.len() > 0 {
+    if c_sources.len() > 0 || c_flags.len() > 0 || libs.len() > 0 || ld_flags.len() > 0 {
         out.push_str("    common: Link {\n")
+        if c_sources.len() > 0 {
+            out.push_str("        c_sources: [\n")
+            for cs in c_sources {
+                out.push_str("            \"${cs}\",\n")
+            }
+            out.push_str("        ]\n")
+        }
+        if c_flags.len() > 0 {
+            out.push_str("        c_flags: [\n")
+            for cf in c_flags {
+                out.push_str("            \"${cf}\",\n")
+            }
+            out.push_str("        ]\n")
+        }
         if libs.len() > 0 {
             out.push_str("        libs: [\n")
             for lib in libs {

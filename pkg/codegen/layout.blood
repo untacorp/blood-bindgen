@@ -29,7 +29,7 @@ priv fn is_opaque_record(unit: bindgen.ir.TranslationUnit, decl_id: bindgen.ir.D
     let .Some(d) = unit.get_decl_view(decl_id) else { return true }
     match d.kind {
         .Record(r) => !r.is_definition || r.fields.len() == 0
-        .Enum(_) | .Typedef(_) | .Function(_) | .Constant(_) => false
+        .Enum(_) | .Typedef(_) | .Function(_) | .GlobalVar(_) | .Constant(_) => false
     }
 }
 
@@ -198,7 +198,7 @@ priv fn contains_target_sized_int(
                                 break true
                             }
                         } else { false }
-                        .Enum(_) | .Typedef(_) | .Function(_) | .Constant(_) => false
+                        .Enum(_) | .Typedef(_) | .Function(_) | .GlobalVar(_) | .Constant(_) => false
                     }
                     .None => false
                 }

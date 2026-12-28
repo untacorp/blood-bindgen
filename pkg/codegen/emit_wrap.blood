@@ -1,0 +1,394 @@
+/// Pure C11/GNU11 wrapper shim generator (`wrappers.c`) and C declarator formatter.
+namespace bindgen.codegen
+
+pub enum WrapperKind {
+    InlineCall {
+        orig_c_symbol: str
+        param_tys: Vec<bindgen.ir.TypeId>
+        ret_ty: bindgen.ir.TypeId
+        is_void_ret: bool
+    }
+    VariadicCall {
+        orig_c_symbol: str
+        fixed_param_tys: Vec<bindgen.ir.TypeId>
+        extra_c_types: Vec<str>
+        ret_ty: bindgen.ir.TypeId
+        is_void_ret: bool
+    }
+    GlobalGet {
+        orig_c_symbol: str
+        var_ty: bindgen.ir.TypeId
+        is_array_decay: bool
+    }
+    GlobalSet {
+        orig_c_symbol: str
+        var_ty: bindgen.ir.TypeId
+    }
+}
+
+pub struct EmittedWrapper {
+    pub c_wrapper_symbol: str
+    pub kind: WrapperKind
+}
+
+priv fn scalar_c_spelling(kind: bindgen.ir.ScalarKind) -> str {
+    match kind {
+        .Void => "void"
+        .Bool => "_Bool"
+        .CharS => "char"
+        .CharU => "unsigned char"
+        .I8 => "int8_t"
+        .U8 => "uint8_t"
+        .I16 => "int16_t"
+        .U16 => "uint16_t"
+        .I32 => "int32_t"
+        .U32 => "uint32_t"
+        .CInt => "int"
+        .CUInt => "unsigned int"
+        .CLong => "long"
+        .CULong => "unsigned long"
+        .I64 => "int64_t"
+        .U64 => "uint64_t"
+        .CLongLong => "long long"
+        .CULongLong => "unsigned long long"
+        .SizeT => "size_t"
+        .SSizeT => "ptrdiff_t"
+        .F32 => "float"
+        .F64 => "double"
+        .LongDouble => "long double"
+        .I128 => "__int128"
+        .U128 => "unsigned __int128"
+    }
+}
+
+priv fn qual_prefix(q: bindgen.ir.Qualifiers) -> str {
+    let out = std.text.Builder.with_capacity(24)
+    if q.is_const {
+        out.push_str("const ")
+    }
+    if q.is_volatile {
+        out.push_str("volatile ")
+    }
+    if q.is_restrict {
+        out.push_str("restrict ")
+    }
+    out.finish()
+}
+
+priv fn qual_after_star(q: bindgen.ir.Qualifiers) -> str {
+    let s = qual_prefix(q)
+    if s.len() > 0 { " ${s}" } else { "" }
+}
+
+priv fn needs_pointer_parens(unit: bindgen.ir.TranslationUnit, pointee_id: bindgen.ir.TypeId) -> bool {
+    let .Some(node) = unit.get_type_view(pointee_id) else { return false }
+    match node.kind {
+        .Array { .. } | .IncompleteArray { .. } | .FunctionProto { .. } => true
+        .Scalar { .. } | .Pointer { .. } | .TypedefRef { .. }
+        | .RecordRef { .. } | .EnumRef { .. } | .Unsupported { .. } => false
+    }
+}
+
+priv fn lookup_decl_c_spelling(
+    unit: bindgen.ir.TranslationUnit,
+    decl: bindgen.ir.DeclId,
+    c_type_spellings: Map<u64, str>,
+) -> Option<str> {
+    if c_type_spellings.lookup(decl.index()) is .Some(cs) {
+        if cs.len() > 0 {
+            return .Some(cs)
+        }
+    }
+    let .Some(d) = unit.get_decl_view(decl) else { return .None }
+    match d.kind {
+        .Record(r) => {
+            if d.name is .Some(n) {
+                let kw = match r.kind {
+                    .Struct => "struct"
+                    .Union => "union"
+                }
+                .Some("${kw} ${n}")
+            } else {
+                .None
+            }
+        }
+        .Enum(_) => {
+            if d.name is .Some(n) {
+                .Some("enum ${n}")
+            } else {
+                .None
+            }
+        }
+        .Typedef(_) => {
+            if d.name is .Some(n) {
+                .Some(n.clone())
+            } else {
+                .None
+            }
+        }
+        .Function(_) | .GlobalVar(_) | .Constant(_) => .None
+    }
+}
+
+priv fn c_decl_recurse(
+    unit: bindgen.ir.TranslationUnit,
+    ty_id: bindgen.ir.TypeId,
+    c_type_spellings: Map<u64, str>,
+    decl_core: str,
+    qual: bindgen.ir.Qualifiers,
+    is_fn_param: bool,
+    depth: u64,
+) -> Option<str> {
+    if depth > 24 {
+        return .None
+    }
+    let .Some(node) = unit.get_type_view(ty_id) else { return .None }
+    match node.kind {
+        .Scalar { kind } => {
+            let base = scalar_c_spelling(kind)
+            let qpre = qual_prefix(qual)
+            if decl_core.len() > 0 {
+                .Some("${qpre}${base} ${decl_core}")
+            } else {
+                .Some("${qpre}${base}")
+            }
+        }
+        .TypedefRef { decl, .. } => {
+            let base = lookup_decl_c_spelling(unit, decl, c_type_spellings) ?? return .None
+            let qpre = qual_prefix(qual)
+            if decl_core.len() > 0 {
+                .Some("${qpre}${base} ${decl_core}")
+            } else {
+                .Some("${qpre}${base}")
+            }
+        }
+        .RecordRef { decl } | .EnumRef { decl } => {
+            let base = lookup_decl_c_spelling(unit, decl, c_type_spellings) ?? return .None
+            let qpre = qual_prefix(qual)
+            if decl_core.len() > 0 {
+                .Some("${qpre}${base} ${decl_core}")
+            } else {
+                .Some("${qpre}${base}")
+            }
+        }
+        .Pointer { pointee, pointee_qual } => {
+            let star = "*${qual_after_star(qual)}"
+            let next_core = if needs_pointer_parens(unit, pointee) {
+                "(${star}${decl_core})"
+            } else {
+                "${star}${decl_core}"
+            }
+            c_decl_recurse(unit, pointee, c_type_spellings, next_core, pointee_qual, false, depth + 1)
+        }
+        .Array { elem, len, elem_qual } => {
+            let next_core = if is_fn_param {
+                if needs_pointer_parens(unit, elem) {
+                    "(*${decl_core})"
+                } else {
+                    "*${decl_core}"
+                }
+            } else {
+                "${decl_core}[${len}]"
+            }
+            c_decl_recurse(unit, elem, c_type_spellings, next_core, elem_qual, false, depth + 1)
+        }
+        .IncompleteArray { elem, elem_qual } => {
+            let next_core = if is_fn_param {
+                if needs_pointer_parens(unit, elem) {
+                    "(*${decl_core})"
+                } else {
+                    "*${decl_core}"
+                }
+            } else {
+                "${decl_core}[]"
+            }
+            c_decl_recurse(unit, elem, c_type_spellings, next_core, elem_qual, false, depth + 1)
+        }
+        .FunctionProto { proto } => {
+            let p_strs: Vec<str> = []
+            for p_id in proto.params {
+                let p_decl = c_decl_recurse(
+                    unit, p_id, c_type_spellings, "", bindgen.ir.Qualifiers {}, true, depth + 1,
+                ) ?? return .None
+                p_strs.push(p_decl)
+            }
+            let params_text = if p_strs.len() == 0 {
+                if proto.is_variadic { "..." } else { "void" }
+            } else {
+                let joined = std.text.join(p_strs, ", ")
+                if proto.is_variadic { "${joined}, ..." } else { joined }
+            }
+            let next_core = "${decl_core}(${params_text})"
+            c_decl_recurse(
+                unit, proto.ret, c_type_spellings, next_core, bindgen.ir.Qualifiers {}, false, depth + 1,
+            )
+        }
+        .Unsupported { .. } => .None
+    }
+}
+
+/// Formats a C11 declaration for `ty_id` binding identifier/declarator `decl_core`.
+pub fn format_c_declarator(
+    unit: bindgen.ir.TranslationUnit,
+    ty_id: bindgen.ir.TypeId,
+    c_type_spellings: Map<u64, str>,
+    decl_core: str,
+    is_fn_param: bool,
+) -> Option<str> {
+    c_decl_recurse(
+        unit,
+        ty_id,
+        c_type_spellings,
+        decl_core,
+        bindgen.ir.Qualifiers {},
+        is_fn_param,
+        0,
+    )
+}
+
+/// Formats a C11 pointer return declarator `elem_ty *decl_core` (used for C array global decay).
+pub fn format_c_pointer_declarator(
+    unit: bindgen.ir.TranslationUnit,
+    elem_ty: bindgen.ir.TypeId,
+    elem_qual: bindgen.ir.Qualifiers,
+    c_type_spellings: Map<u64, str>,
+    decl_core: str,
+) -> Option<str> {
+    let next_core = if needs_pointer_parens(unit, elem_ty) {
+        "(*${decl_core})"
+    } else {
+        "*${decl_core}"
+    }
+    c_decl_recurse(unit, elem_ty, c_type_spellings, next_core, elem_qual, false, 0)
+}
+
+priv fn build_c_param_list(
+    unit: bindgen.ir.TranslationUnit,
+    param_tys: [bindgen.ir.TypeId],
+    extra_c_types: [str],
+    c_type_spellings: Map<u64, str>,
+) -> Option<(str, str)> {
+    let c_params: Vec<str> = []
+    let c_args: Vec<str> = []
+    let idx: u64 = 0
+
+    for p_ty in param_tys {
+        let arg_name = "_bw_arg${idx}"
+        let decl = format_c_declarator(unit, p_ty, c_type_spellings, arg_name, true) ?? return .None
+        c_params.push(decl)
+        c_args.push(arg_name)
+        idx += 1
+    }
+    for ec in extra_c_types {
+        let arg_name = "_bw_arg${idx}"
+        c_params.push("${ec} ${arg_name}")
+        c_args.push(arg_name)
+        idx += 1
+    }
+
+    let param_str = if c_params.len() == 0 { "void" } else { std.text.join(c_params, ", ") }
+    let args_str = std.text.join(c_args, ", ")
+    .Some((param_str, args_str))
+}
+
+/// Renders the C wrapper implementation file (`wrappers.c`) for all planned wrappers.
+pub fn render_wrap_c(
+    unit: bindgen.ir.TranslationUnit,
+    plan: PlannedUnit,
+) -> str {
+    if plan.wrappers.len() == 0 {
+        return ""
+    }
+    let c_type_spellings = plan.c_type_spellings
+    let out = std.text.Builder.with_capacity(2048)
+    out.push_str("/* Auto-generated C wrapper shims by blood-bindgen. Do not edit by hand. */\n")
+    out.push_str("#if defined(__clang__)\n")
+    out.push_str("#pragma clang diagnostic push\n")
+    out.push_str("#pragma clang diagnostic ignored \"-Wdeprecated-declarations\"\n")
+    out.push_str("#elif defined(__GNUC__)\n")
+    out.push_str("#pragma GCC diagnostic push\n")
+    out.push_str("#pragma GCC diagnostic ignored \"-Wdeprecated-declarations\"\n")
+    out.push_str("#endif\n")
+    out.push_str("#include <stddef.h>\n")
+    out.push_str("#include <stdint.h>\n")
+    if plan.config.c_header_include.len() > 0 {
+        out.push_str("#include \"${plan.config.c_header_include}\"\n")
+    }
+    out.push_str("\n")
+
+    for w in plan.wrappers {
+        match w.kind {
+            .InlineCall { orig_c_symbol, param_tys, ret_ty, is_void_ret } => {
+                if build_c_param_list(unit, param_tys.view_of(), [], c_type_spellings) is .Some((pstr, astr)) {
+                    let fn_sig = "${w.c_wrapper_symbol}(${pstr})"
+                    if format_c_declarator(unit, ret_ty, c_type_spellings, fn_sig, false) is .Some(hdr) {
+                        out.push_str("${hdr} {\n")
+                        if is_void_ret {
+                            out.push_str("    ${orig_c_symbol}(${astr});\n")
+                        } else {
+                            out.push_str("    return ${orig_c_symbol}(${astr});\n")
+                        }
+                        out.push_str("}\n\n")
+                    }
+                }
+            }
+            .VariadicCall { orig_c_symbol, fixed_param_tys, extra_c_types, ret_ty, is_void_ret } => {
+                if build_c_param_list(
+                    unit,
+                    fixed_param_tys.view_of(),
+                    extra_c_types.view_of(),
+                    c_type_spellings,
+                ) is .Some((pstr, astr)) {
+                    let fn_sig = "${w.c_wrapper_symbol}(${pstr})"
+                    if format_c_declarator(unit, ret_ty, c_type_spellings, fn_sig, false) is .Some(hdr) {
+                        out.push_str("${hdr} {\n")
+                        if is_void_ret {
+                            out.push_str("    ${orig_c_symbol}(${astr});\n")
+                        } else {
+                            out.push_str("    return ${orig_c_symbol}(${astr});\n")
+                        }
+                        out.push_str("}\n\n")
+                    }
+                }
+            }
+            .GlobalGet { orig_c_symbol, var_ty, is_array_decay } => {
+                let fn_sig = "${w.c_wrapper_symbol}(void)"
+                let decl_opt: Option<str> = if is_array_decay {
+                    let base = unwrap_typedef_id(unit, var_ty, 0)
+                    match unit.get_type_view(base) {
+                        .Some(vn) => match vn.kind {
+                            .Array { elem, elem_qual, .. } | .IncompleteArray { elem, elem_qual } => {
+                                format_c_pointer_declarator(unit, elem, elem_qual, c_type_spellings, fn_sig)
+                            }
+                            .Scalar { .. } | .Pointer { .. } | .TypedefRef { .. }
+                            | .RecordRef { .. } | .EnumRef { .. } | .FunctionProto { .. }
+                            | .Unsupported { .. } => .None
+                        }
+                        .None => .None
+                    }
+                } else {
+                    format_c_declarator(unit, var_ty, c_type_spellings, fn_sig, false)
+                }
+                if decl_opt is .Some(hdr) {
+                    out.push_str("${hdr} {\n")
+                    out.push_str("    return ${orig_c_symbol};\n")
+                    out.push_str("}\n\n")
+                }
+            }
+            .GlobalSet { orig_c_symbol, var_ty } => {
+                if format_c_declarator(unit, var_ty, c_type_spellings, "_bw_val", false) is .Some(pdecl) {
+                    out.push_str("void ${w.c_wrapper_symbol}(${pdecl}) {\n")
+                    out.push_str("    ${orig_c_symbol} = _bw_val;\n")
+                    out.push_str("}\n\n")
+                }
+            }
+        }
+    }
+
+    out.push_str("#if defined(__clang__)\n")
+    out.push_str("#pragma clang diagnostic pop\n")
+    out.push_str("#elif defined(__GNUC__)\n")
+    out.push_str("#pragma GCC diagnostic pop\n")
+    out.push_str("#endif\n")
+    out.finish()
+}
