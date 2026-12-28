@@ -14,8 +14,8 @@
 
 - [`pkg/ir`](pkg/ir/package.blood) (`bindgen.ir`, `caps: []`): Pure flat-arena C ABI intermediate representation with typed ordinal IDs (`TypeId`, `DeclId`, `FileId`), source path interning, USR deduplication, explicit `UnsupportedReason` diagnostics, and structural/cycle/layout invariant validation.
 - [`pkg/codegen`](pkg/codegen/package.blood) (`bindgen.codegen`, `caps: []`): Pure deterministic IR-to-Blood translator split across naming (`naming.blood`, `names.blood`), ABI layout checks (`layout.blood`), type conversion (`type_map.blood`), planning (`mapper.blood`), and emitters (`emit_blood.blood`, `emit_verify.blood`).
-- [`pkg/clang`](pkg/clang/package.blood) (`bindgen.clang`): Isolated `libclang` FFI boundary (`shim.c` dynamic cursor collector + `CXString`/token cleanup, `linear` RAII wrappers, `CxTypeKey` memoization, `#define` literal extraction, and `static`/`inline` filtering) producing validated `bindgen.ir.TranslationUnit` values.
-- [`app/blood-bindgen`](app/blood-bindgen/package.blood) (`blood-bindgen`, entry `bindgen.cli.main`): CLI tool (`std.cli`) and C layout cross-verification runner (`$BLOOD_CC` or `clang -fsyntax-only`, sharing `--std`, `--target`, `-I`, `--isystem`, `-D`, and `--clang-arg` with `libclang`).
+- [`pkg/clang`](pkg/clang/package.blood) (`bindgen.clang`): Isolated `libclang` FFI boundary (`shim.c` dynamic cursor collector, `CXString`/token cleanup, `CXUnsavedFile` `#define` expression probe via `clang_Cursor_Evaluate`, `linear` RAII wrappers, `CxTypeKey` memoization, and `static`/`inline` linkage detection) producing validated `bindgen.ir.TranslationUnit` values.
+- [`app/blood-bindgen`](app/blood-bindgen/package.blood) (`blood-bindgen`, entry `bindgen.cli.main`): CLI tool (`std.cli`), `$PKG_CONFIG` resolver, and dual C/Blood verifier (`--verify` C11 `_Static_assert`s via `$BLOOD_CC` / `clang` plus `--verify-roundtrip` runtime C <-> Blood ABI probes, sharing `--std`, `--target`, `-I`, `--isystem`, `-D`, and `--clang-arg` with `libclang`).
 
 See [`docs/architecture.md`](docs/architecture.md) for invariants and verified Blood C-ABI rules.
 
@@ -82,7 +82,8 @@ blood-bindgen path/to/header.h \
 - `--slice <FN.PARAM>`: Explicitly map pointer/array buffer parameters (matching `<function_glob>.<param_glob>`) to Blood `@ptr Option<[T]>` (`const`) or `@ptr mut [T]` (`mut`) slices so callers can pass `str`, `[T]`, or `Vec<T>` without `std.Unsafe`. Fails closed if invalid, unmatched, or targeting non-buffer/opaque parameters.
 - `--wrap-c <FILE>` / `--wrap-prefix <PREFIX>`: Emit C wrapper shims into `<FILE>` (default symbol prefix `blood_wrap_`) for `static inline` C helpers, `extern` global variables (getters, array decay getters, and mutable setters), and `--variadic` specializations; automatically adds `c_sources`/`c_flags` and wrapper globs to `--manifest` and syntax-checks the generated C during `--verify`.
 - `--variadic <FN=TYPES>`: Specialize variadic C functions (with `--wrap-c`) into fixed-arity C wrappers + Blood methods (e.g. `--variadic "curl_easy_setopt=long" --variadic "curl_easy_setopt=cstr"`; supported tokens: `i32`, `u32`, `i64`, `u64`, `long`, `ulong`, `size`, `ssize`, `f64`, `cstr`, `ptr`, `mut_ptr`, `void`).
-- `--no-macros`: Skip extracting object-like `#define` numeric, float, and string literal constants.
+- `--verify` / `--verify-roundtrip`: `--verify` compiles generated C11 `_Static_assert`s checking struct/enum `sizeof`/`_Alignof`/`offsetof`, enum values, integer `#define` constants, and `--wrap-c` syntax via `$BLOOD_CC` / `clang`; `--verify-roundtrip` also compiles and runs a temporary Blood + C static-library test package asserting runtime constant parity (`f64`, `str`, integers, enums), opaque handle null niches, callbacks, and `@repr(C)` struct/union ABI roundtrips.
+- `--no-macros` / `--no-macro-probe`: Skip all `#define` constants (`--no-macros`) or skip probing multi-token `#define` expression macros (`--no-macro-probe`).
 - `--opaque-unsupported`: Emit layout-pinned opaque byte-array structs (`priv raw_bytes: [u8; N]`) instead of skipping records with bitfields, Blood-incompatible `@repr(C)` alignment/packing, or union members with target-sized integers.
 - `--include-system` / `--strict` / `-q`: Include all system headers, exit with status `2` on any unsupported declaration diagnostic, or suppress diagnostic summaries on stderr.
 
@@ -108,7 +109,7 @@ Verified on Linux `x86_64` against `blood-bindgen --verify` and `blood check`:
 
 - Targets **C ABI** headers (`.h`); C++ headers require a `extern "C"` wrapper.
 - Unspecialized variadic C functions (`...` without matching `--variadic` + `--wrap-c`), `va_list`, `long double`, `_Complex`, SIMD vectors, and callbacks taking target-sized integers (`CSize`, `CLong`, `CULong`) fail closed with structured warnings.
-- Only object-like `#define` numeric, float, and string literals are extracted; function-like macros, multi-token expressions, and macro-generated API declarations (e.g. `fftw3.h`, `pcre2.h`) are not expanded into functions.
+- `#define` expression probing evaluates compile-time constant integers, floats, strings, enum aliases, and bitmask/arithmetic expressions; function-like macros, non-constant runtime expressions, and macro-generated API declarations (e.g. `fftw3.h`, `pcre2.h`) are not expanded into functions.
 - Generated bindings are raw `extern service` interfaces (`Option<Ptr<T>>`, `Option<MutPtr<T>>`, handles); safe RAII/`linear` wrappers are left to consumer crates.
 
 ## Related Projects & Community

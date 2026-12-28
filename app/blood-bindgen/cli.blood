@@ -26,8 +26,11 @@ pub struct Args {
     @cli.Command(long: "verify-blood", value_name: "FILE", help: "Write Blood layout test file to FILE")
     pub verify_blood: Option<str>
 
-    @cli.Command(long: "verify", help: "Run host C compiler on the generated C11 layout verification harness")
+    @cli.Command(long: "verify", help: "Run host C compiler on the generated C11 layout & constant verification harness")
     pub verify: bool = false
+
+    @cli.Command(long: "verify-roundtrip", help: "Compile and run temporary C <-> Blood runtime ABI & constant roundtrip tests")
+    pub verify_roundtrip: bool = false
 
     @cli.Command(short: "n", long: "namespace", value_name: "NS", default: "bindings", help: "Target Blood namespace")
     pub namespace_name: str = "bindings"
@@ -83,8 +86,11 @@ pub struct Args {
     @cli.Command(long: "variadic", value_name: "FN=TYPES", help: "Specialize a variadic C function for `--wrap-c` (e.g. `curl_easy_setopt=long`)")
     pub variadic: Vec<str>
 
-    @cli.Command(long: "no-macros", help: "Skip extracting `#define` literal constants")
+    @cli.Command(long: "no-macros", help: "Skip extracting `#define` constants")
     pub no_macros: bool = false
+
+    @cli.Command(long: "no-macro-probe", help: "Skip probing multi-token `#define` expression macros")
+    pub no_macro_probe: bool = false
 
     @cli.Command(long: "opaque-unsupported", help: "Emit layout-pinned opaque byte structs instead of skipping bitfields/packed structs")
     pub opaque_unsupported: bool = false
@@ -294,6 +300,7 @@ pub fn run_with_args(args: Args) -> u8 needs {
         clang_args,
         skip_function_bodies: true,
         include_macros: !args.no_macros,
+        probe_macros: !args.no_macros && !args.no_macro_probe,
         include_system_headers: args.include_system,
         allow_file_prefixes: args.allow_prefix.clone(),
     }
@@ -366,7 +373,7 @@ pub fn run_with_args(args: Args) -> u8 needs {
         }
     }
 
-    if args.verify {
+    if args.verify || args.verify_roundtrip {
         let h_dir = header_parent_dir(args.header)
         let verify_res: Result<(), VerifyFailure> = try {
             run_c_layout_check(
@@ -382,6 +389,18 @@ pub fn run_with_args(args: Args) -> u8 needs {
                     verify_clang_args,
                 )?
             }
+            if args.verify_roundtrip {
+                let rt_bundle = bindgen.codegen.generate_roundtrip(unit, emit_cfg)
+                run_roundtrip_verify(
+                    bundle.blood_source,
+                    bundle.verify_blood_source,
+                    bundle.wrap_c_source,
+                    bundle.emitted_symbols,
+                    rt_bundle,
+                    h_dir,
+                    verify_clang_args,
+                )?
+            }
             .Ok(())
         } catch {
             err => .Err(err)
@@ -389,7 +408,11 @@ pub fn run_with_args(args: Args) -> u8 needs {
         match verify_res {
             .Ok(()) => {
                 if !args.quiet {
-                    std.sys.Stdio.eprintln("blood-bindgen: verified C11 ABI layout assertions with clang")
+                    if args.verify_roundtrip {
+                        std.sys.Stdio.eprintln("blood-bindgen: verified C11 layouts, constants, and C <-> Blood runtime ABI roundtrips")
+                    } else {
+                        std.sys.Stdio.eprintln("blood-bindgen: verified C11 ABI layout & constant assertions with clang")
+                    }
                 }
             }
             .Err(VerifyFailure.ToolIo { message }) => {
@@ -397,7 +420,7 @@ pub fn run_with_args(args: Args) -> u8 needs {
                 return 1u8
             }
             .Err(VerifyFailure.CompilerRejected { stderr }) => {
-                std.sys.Stdio.eprintln("blood-bindgen: C11 layout verification failed:\n${stderr}")
+                std.sys.Stdio.eprintln("blood-bindgen: verification failed:\n${stderr}")
                 return 1u8
             }
         }

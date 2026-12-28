@@ -482,3 +482,68 @@ test "end-to-end --wrap-c + --variadic compiles and executes inline, globals, an
         assert out.status is .Code(0)
     }
 }
+
+test "end-to-end --verify-roundtrip executes macro probes, enums, structs, unions, handles, and callbacks across C ABI" {
+    provide {
+        bindgen.clang.Libclang,
+        std.mem.Arena,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+    } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_m4_e2e")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let out_blood = std.path.join(dir.path(), "bindings.blood")
+        let wrap_c = std.path.join(dir.path(), "wrappers.c")
+        let hdr = std.path.join(dir.path(), "abi_suite.h")
+        let hdr_src = "#include <stdbool.h>\n#include <stdint.h>\n#define ABI_BIT_A (1 << 2)\n#define ABI_BIT_B (1U << 5)\n#define ABI_MASK (ABI_BIT_A | ABI_BIT_B)\n#define ABI_ERR_U64 (0ULL - 2)\n#define ABI_NEG_I64 (- (10 + 5))\n#define ABI_SCALE (3.0 / 2.0)\n#define ABI_WHOLE (1.0 + 2.0)\n#define ABI_TAG \"v\" \"2.0\"\nstruct OpaqueEnv;\ntypedef enum {\n    ABI_KIND_ZERO = 0,\n    ABI_KIND_ONE = 1\n} AbiKind;\n#define ABI_KIND_ONE ABI_KIND_ONE\ntypedef struct {\n    bool enabled;\n    AbiKind kind;\n    double weight;\n    int64_t code;\n} FlatConfig;\ntypedef struct {\n    int32_t id;\n    const char *name;\n    int32_t (*hook)(int32_t);\n} HandleConfig;\ntypedef union {\n    uint32_t as_u32;\n    float as_f32;\n} BitsUnion;\nstruct OpaqueEnv *abi_open(int32_t seed);\nstatic inline int32_t abi_inline_add(int32_t a, int32_t b) { return a + b; }\n"
+        std.sys.write_text(hdr, hdr_src)?
+
+        let code = run_with_args(Args {
+            header: hdr,
+            output: .Some(out_blood.clone()),
+            manifest: .None,
+            verify_c: .None,
+            verify_blood: .None,
+            verify: true,
+            verify_roundtrip: true,
+            namespace_name: "abi_suite",
+            service_name: "AbiSuiteApi",
+            strip_prefix: .Some("abi_"),
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            pkg_config: [],
+            lib: [],
+            lib_dir: [],
+            allow_prefix: [],
+            target: .None,
+            symbol_glob: [],
+            slice: [],
+            wrap_c: .Some(wrap_c),
+            wrap_prefix: "bw_",
+            variadic: [],
+            no_macros: false,
+            no_macro_probe: false,
+            opaque_unsupported: false,
+            include_system: false,
+            strict: true,
+            quiet: true,
+        })
+        assert code == 0u8
+
+        let emitted = std.sys.Fs.read_text(out_blood)?
+        assert emitted.contains("pub const ABI_MASK:")
+        assert emitted.contains("pub const ABI_ERR_U64: u64 = 18446744073709551614")
+        assert emitted.contains("pub const ABI_NEG_I64: i64 = -15")
+        assert emitted.contains("pub const ABI_SCALE: f64 = 1.5")
+        assert emitted.contains("pub const ABI_WHOLE: f64 = 3.0")
+        assert emitted.contains("pub const ABI_TAG: str = \"v2.0\"")
+        assert emitted.contains("pub const ABI_KIND_ONE: AbiKind = AbiKind { raw: 1 }")
+        assert !emitted.contains("ABI_KIND_ONE_2")
+    }
+}

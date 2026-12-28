@@ -109,6 +109,7 @@ pub struct EmittedFunction {
 
 pub struct EmittedConstant {
     pub blood_name: str
+    pub c_name: str
     pub blood_ty: str
     pub value_expr: str
     pub doc: Option<str>
@@ -133,6 +134,7 @@ priv fn plan_enums(
     c_type_spellings: Map<u64, str>,
     mctx: MapperCtx,
     mut used_top_names: Set<str>,
+    mut enum_const_values: Map<str, bindgen.ir.EnumConstant>,
 ) -> Vec<EmittedEnum> {
     let enums: Vec<EmittedEnum> = []
     for id in unit.top_decls {
@@ -149,6 +151,14 @@ priv fn plan_enums(
             for c in e.constants {
                 let raw_cname = sanitize_ident(c.name, "ENUM_ITEM")
                 let cname = claim_unique_name(raw_cname, mut used_top_names)
+                if !enum_const_values.contains(c.name) {
+                    enum_const_values.insert(c.name.clone(), bindgen.ir.EnumConstant {
+                        name: c.name.clone(),
+                        signed_val: c.signed_val,
+                        unsigned_val: c.unsigned_val,
+                        is_unsigned: c.is_unsigned,
+                    })
+                }
                 consts.push(EmittedEnumConst {
                     blood_name: cname,
                     c_name: c.name.clone(),
@@ -1056,35 +1066,66 @@ priv fn plan_global_var_item(
     }
 }
 
+priv fn is_matching_enum_constant(
+    raw_name: str,
+    val: view bindgen.ir.ConstantValue,
+    enum_const_values: Map<str, bindgen.ir.EnumConstant>,
+) -> bool {
+    let .Some(ec) = enum_const_values.lookup(raw_name) else { return false }
+    match val {
+        .Signed(sv) => if ec.is_unsigned {
+            sv >= 0 && sv.to_u64() == ec.unsigned_val
+        } else {
+            sv == ec.signed_val
+        }
+        .Unsigned(uv) => if ec.is_unsigned {
+            uv == ec.unsigned_val
+        } else {
+            ec.signed_val >= 0 && ec.signed_val.to_u64() == uv
+        }
+        .Float(_) | .Str(_) => false
+    }
+}
+
 priv fn plan_constant_item(
     id: bindgen.ir.DeclId,
     d: view bindgen.ir.Decl,
     val: view bindgen.ir.ConstantValue,
-    mctx: MapperCtx,
+    enum_const_values: Map<str, bindgen.ir.EnumConstant>,
+    mut used_top_names: Set<str>,
     mut constants: Vec<EmittedConstant>,
 ) {
-    let const_name = mctx.decl_names.get_cloned(id.index()) ?? "CONST_${id.index()}"
+    let raw_name = owned_or(d.name, "CONST_${id.index()}")
+    if is_matching_enum_constant(raw_name, val, enum_const_values) {
+        return
+    }
+    let clean = sanitize_ident(raw_name, "CONST_${id.index()}")
+    let const_name = claim_unique_name(clean, mut used_top_names)
     match val {
         .Signed(v) => constants.push(EmittedConstant {
             blood_name: const_name,
+            c_name: raw_name,
             blood_ty: "i64",
             value_expr: "${v}",
             doc: d.doc.clone(),
         })
         .Unsigned(v) => constants.push(EmittedConstant {
             blood_name: const_name,
+            c_name: raw_name,
             blood_ty: "u64",
             value_expr: "${v}",
             doc: d.doc.clone(),
         })
         .Float(raw) => constants.push(EmittedConstant {
             blood_name: const_name,
+            c_name: raw_name,
             blood_ty: "f64",
             value_expr: raw.clone(),
             doc: d.doc.clone(),
         })
         .Str(raw) => constants.push(EmittedConstant {
             blood_name: const_name,
+            c_name: raw_name,
             blood_ty: "str",
             value_expr: "\"${escape_blood_string(raw)}\"",
             doc: d.doc.clone(),
@@ -1145,7 +1186,15 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
         target_int_cache: Map.new(),
     }
 
-    let enums = plan_enums(unit, config, names.c_type_spellings, mctx, mut names.used_top_names)
+    let enum_const_values = Map.new<str, bindgen.ir.EnumConstant>()
+    let enums = plan_enums(
+        unit,
+        config,
+        names.c_type_spellings,
+        mctx,
+        mut names.used_top_names,
+        mut enum_const_values,
+    )
 
     let records = plan_records_phase(unit, config, names.c_type_spellings, mut mctx, mut diagnostics)
 
@@ -1215,7 +1264,14 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
                 mut names.used_fn_names, mut used_wrap_c_syms,
                 mut mctx, mut functions, mut emitted_symbols, mut wrappers, mut diagnostics,
             )
-            .Constant(val) => plan_constant_item(id, d, val, mctx, mut constants)
+            .Constant(val) => plan_constant_item(
+                id,
+                d,
+                val,
+                enum_const_values,
+                mut names.used_top_names,
+                mut constants,
+            )
         }
     }
 
@@ -1267,6 +1323,9 @@ priv fn escape_blood_string(s: str) -> str {
             out.push_str("\\r")
         } else if c == '\t' {
             out.push_str("\\t")
+        } else if c < 32u32 || c == 127u32 {
+            out.push_str("\\x")
+            out.push_str(std.text.fmt_hex_u64(c.to_u64(), 2))
         } else {
             let _ = out.push_scalar(c)
         }

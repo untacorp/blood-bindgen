@@ -59,6 +59,17 @@ priv struct CxTypeKey {
     data1: u64
 }
 
+priv struct MacroCand {
+    name: str
+    usr: str
+    origin: bindgen.ir.SourceOrigin
+}
+
+priv struct MacroRefEdge {
+    name: str
+    refs: Vec<str>
+}
+
 priv struct TranslateCtx {
     tu_raw: CxTranslationUnit
     unit: bindgen.ir.TranslationUnit
@@ -66,7 +77,31 @@ priv struct TranslateCtx {
     type_cache: Map<CxTypeKey, bindgen.ir.TypeId>
     allow_file_prefixes: Vec<str>
     include_system_headers: bool
+    probe_macros: bool
     file_allowed_cache: Map<u64, bool>
+    const_decls_by_name: Map<str, bindgen.ir.DeclId>
+    macro_cands: Vec<MacroCand>
+    macro_cand_index: Map<str, u64>
+    overridden_macros: Set<str>
+    macro_ref_edges: Vec<MacroRefEdge>
+    volatile_macros: Set<str>
+}
+
+priv fn new_volatile_macro_set() -> Set<str> {
+    let s = Set.new<str>()
+    let _ = s.insert("__LINE__")
+    let _ = s.insert("__FILE__")
+    let _ = s.insert("__FILE_NAME__")
+    let _ = s.insert("__BASE_FILE__")
+    let _ = s.insert("__DATE__")
+    let _ = s.insert("__TIME__")
+    let _ = s.insert("__TIMESTAMP__")
+    let _ = s.insert("__COUNTER__")
+    let _ = s.insert("__INCLUDE_LEVEL__")
+    let _ = s.insert("__FUNCTION__")
+    let _ = s.insert("__PRETTY_FUNCTION__")
+    let _ = s.insert("__func__")
+    s
 }
 
 /// Parses `header_path` with `libclang` and builds a validated `bindgen.ir.TranslationUnit`.
@@ -87,7 +122,14 @@ pub fn translate_header(
         type_cache: Map.new(),
         allow_file_prefixes: options.allow_file_prefixes.clone(),
         include_system_headers: options.include_system_headers,
+        probe_macros: options.include_macros && options.probe_macros,
         file_allowed_cache: Map.new(),
+        const_decls_by_name: Map.new(),
+        macro_cands: [],
+        macro_cand_index: Map.new(),
+        overridden_macros: Set.new(),
+        macro_ref_edges: [],
+        volatile_macros: new_volatile_macro_set(),
     }
 
     let root = tu.root_cursor()
@@ -96,11 +138,19 @@ pub fn translate_header(
 
     for i in 0..children.len() {
         let child = children.get(i)
+        if ctx.probe_macros && child.kind == CX_CURSOR_MACRO_DEFINITION {
+            record_macro_refs(child, mut ctx)
+        }
         let origin = cursor_origin(child, mut ctx)
         if !is_origin_allowed(origin, mut ctx) {
             continue
         }
         let _ = translate_top_decl(child, true, mut ctx)?
+    }
+
+    if ctx.probe_macros && ctx.macro_cands.len() > 0 {
+        propagate_volatile_macros(mut ctx)
+        probe_macro_expressions(idx, header_path, options, mut ctx)?
     }
 
     ctx.unit.validate()?
@@ -808,32 +858,334 @@ priv fn translate_var_decl(
     .Some(ctx.unit.upsert_decl(move decl, is_top_level))
 }
 
+priv fn upsert_constant_value(
+    name: str,
+    move usr: str,
+    origin: bindgen.ir.SourceOrigin,
+    move val: bindgen.ir.ConstantValue,
+    is_top_level: bool,
+    mut ctx: TranslateCtx,
+) -> bindgen.ir.DeclId {
+    if ctx.const_decls_by_name.lookup(name) is .Some(existing_id) {
+        let idx = existing_id.index()
+        if idx < ctx.unit.decls.len() {
+            ctx.unit.decls[idx].kind = .Constant(move val)
+            ctx.unit.decls[idx].origin = origin
+            return existing_id
+        }
+    }
+    let decl = bindgen.ir.Decl {
+        name: .Some(name.clone()),
+        usr,
+        origin,
+        doc: .None,
+        kind: .Constant(move val),
+    }
+    let id = ctx.unit.upsert_decl(move decl, is_top_level)
+    ctx.const_decls_by_name.insert(name.clone(), id)
+    id
+}
+
+priv fn is_ascii_c_ident(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok_char = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (i > 0 && b >= '0' && b <= '9')
+        if !ok_char {
+            return false
+        }
+    }
+    true
+}
+
 priv fn translate_macro_definition(
     c: CxCursor,
     is_top_level: bool,
     mut ctx: TranslateCtx,
 ) -> Option<bindgen.ir.DeclId> needs { Libclang } {
-    let tok = Libclang.macro_literal(ctx.tu_raw, c)
-    if tok.has_literal == 0 {
-        return .None
-    }
-    let lit = cx_string_to_str(tok.spelling)
     let name = cx_string_to_str(Libclang.get_cursor_spelling(c))
-    if name.len() == 0 || lit.len() == 0 {
+    if name.len() == 0 || !is_ascii_c_ident(name) {
         return .None
     }
-    let is_neg = tok.is_negative != 0
-    let val = parse_c_literal(lit, is_neg) ?? return .None
+    if name.starts_with("__blood_bindgen_") || name.starts_with("__bg_") {
+        return .None
+    }
+    let tok = Libclang.macro_literal(ctx.tu_raw, c)
+    if tok.has_literal != 0 {
+        let lit = cx_string_to_str(tok.spelling)
+        if lit.len() > 0 {
+            if parse_c_literal(lit, tok.is_negative != 0) is .Some(val) {
+                let origin = cursor_origin(c, mut ctx)
+                let usr = cursor_usr_or_fallback(c, origin, name)
+                let _ = ctx.overridden_macros.remove(name)
+                return .Some(upsert_constant_value(name, move usr, origin, move val, is_top_level, mut ctx))
+            }
+        }
+    } else {
+        Libclang.dispose_string(tok.spelling)
+    }
+
+    if !is_top_level || !ctx.probe_macros {
+        return .None
+    }
+    if Libclang.macro_is_expr_candidate(ctx.tu_raw, c) == 0 {
+        return .None
+    }
     let origin = cursor_origin(c, mut ctx)
     let usr = cursor_usr_or_fallback(c, origin, name)
-    let decl = bindgen.ir.Decl {
-        name: .Some(name),
-        usr,
-        origin,
-        doc: .None,
-        kind: .Constant(val),
+    let _ = ctx.overridden_macros.insert(name.clone())
+    if ctx.macro_cand_index.lookup(name) is .Some(existing_idx) {
+        ctx.macro_cands[existing_idx] = MacroCand { name: name.clone(), usr, origin }
+    } else {
+        let next_idx = ctx.macro_cands.len()
+        ctx.macro_cand_index.insert(name.clone(), next_idx)
+        ctx.macro_cands.push(MacroCand { name, usr, origin })
     }
-    .Some(ctx.unit.upsert_decl(move decl, is_top_level))
+    .None
+}
+
+priv fn escape_c_include_literal(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    for c in s.chars() {
+        if c == '\\' || c == '"' {
+            out.push_byte('\\')
+        }
+        let _ = out.push_scalar(c)
+    }
+    out.finish()
+}
+
+priv fn probe_header_include_and_virtual(header_path: str) -> (str, str) {
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, header_path) catch {
+        std.NotFound => "."
+    }
+    let base = std.path.file_name_in(flavor, header_path) catch {
+        std.NotFound => header_path.clone()
+    }
+    let vpath = std.path.join_in(flavor, parent, "__blood_bindgen_macro_probe.c")
+    (base, vpath)
+}
+
+priv fn build_probe_clang_args(orig: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let has_err_limit = false
+    for a in orig {
+        if a == "-Werror" {
+            continue
+        }
+        out.push(a.clone())
+        if a.starts_with("-ferror-limit=") {
+            has_err_limit = true
+        }
+    }
+    if !has_err_limit {
+        out.push("-ferror-limit=0")
+    }
+    out.push("-Wno-error")
+    out
+}
+
+priv fn parse_probe_index(spelling: str) -> Option<u64> {
+    if !spelling.starts_with("__bg_p_") {
+        return .None
+    }
+    let digits = spelling[7..spelling.len()]
+    if digits.len() == 0 {
+        return .None
+    }
+    let v = std.num.parse_u64(digits) catch {
+        std.Malformed | std.Overflow => return .None
+    }
+    .Some(v)
+}
+
+priv fn record_macro_refs(c: CxCursor, mut ctx: TranslateCtx) needs { Libclang } {
+    let name = cx_string_to_str(Libclang.get_cursor_spelling(c))
+    if name.len() == 0 {
+        return
+    }
+    let raw_idents = Libclang.macro_body_idents(ctx.tu_raw, c)
+    defer Libclang.owned_str_free(raw_idents)
+    let .Some(cs) = Libclang.owned_str_view(raw_idents) else { return }
+    let text = cs.to_str() catch { std.Malformed => return }
+    let refs: Vec<str> = []
+    for part in text.split(" ") {
+        if part.len() > 0 {
+            refs.push(part.clone())
+        }
+    }
+    if refs.len() > 0 {
+        ctx.macro_ref_edges.push(MacroRefEdge { name, refs })
+    }
+}
+
+priv fn propagate_volatile_macros(mut ctx: TranslateCtx) {
+    loop {
+        let changed = false
+        for edge in ctx.macro_ref_edges {
+            if ctx.volatile_macros.contains(edge.name) {
+                continue
+            }
+            for r in edge.refs {
+                if ctx.volatile_macros.contains(r) {
+                    if ctx.volatile_macros.insert(edge.name.clone()) {
+                        changed = true
+                    }
+                    break
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+}
+
+priv fn eval_to_constant_value(move ev: CxMacroEval) -> Option<bindgen.ir.ConstantValue> needs { Libclang } {
+    defer Libclang.macro_eval_free(ev)
+    if ev.kind == 1 {
+        return .Some(.Signed(ev.i_val))
+    }
+    if ev.kind == 2 {
+        return .Some(.Unsigned(ev.u_val))
+    }
+    if ev.kind == 3 || ev.kind == 4 {
+        let .Some(cs) = Libclang.macro_eval_str(ev) else { return .None }
+        let s = cs.to_str() catch {
+            std.Malformed => return .None
+        }
+        if ev.kind == 3 {
+            return .Some(.Float(s))
+        }
+        if s.contains("__blood_bindgen_macro_probe.c") {
+            return .None
+        }
+        return .Some(.Str(s))
+    }
+    .None
+}
+
+priv fn probe_macro_range(
+    idx: Index,
+    include_target: str,
+    virtual_path: str,
+    probe_args: Vec<str>,
+    start: u64,
+    end: u64,
+    mut ctx: TranslateCtx,
+) needs { Libclang, std.mem.Arena } fails { Error } {
+    if start >= end {
+        return
+    }
+    let src = std.text.Builder.with_capacity(512 + (end - start) * 96)
+    src.push_str("#include \"${include_target}\"\n")
+    src.push_str("#ifndef __BLOOD_BINDGEN_PROBE_DONE\n")
+    src.push_str("#define __BLOOD_BINDGEN_PROBE_DONE 1\n")
+    let count_queued: u64 = 0
+    for i in start..end {
+        let cand_name = ctx.macro_cands[i].name
+        if !ctx.overridden_macros.contains(cand_name) || ctx.volatile_macros.contains(cand_name) {
+            continue
+        }
+        count_queued += 1
+        src.push_str("#ifdef ${cand_name}\n")
+        src.push_str("__typeof__((${cand_name})) __bg_p_${i} = (${cand_name});\n")
+        src.push_str("#endif\n")
+    }
+    if count_queued == 0 {
+        return
+    }
+    src.push_str("int __bg_probe_sentinel = 1234567;\n")
+    src.push_str("#endif\n")
+    let source_text = src.finish()
+
+    let probe_tu_opt = TranslationUnit.open_unsaved_probe(idx, virtual_path, source_text, probe_args)?
+    let .Some(probe_tu) = probe_tu_opt else { return }
+    defer probe_tu.close()
+
+    let root = probe_tu.root_cursor()
+    let children = CursorList.collect_children(root)?
+    defer children.close()
+
+    let saw_sentinel = false
+    let evaluated = Map.new<u64, bindgen.ir.ConstantValue>()
+
+    for i in 0..children.len() {
+        let ch = children.get(i)
+        if ch.kind != CX_CURSOR_VAR_DECL {
+            continue
+        }
+        let sp = cx_string_to_str(Libclang.get_cursor_spelling(ch))
+        if sp == "__bg_probe_sentinel" {
+            let ev = Libclang.eval_var_cursor(ch)
+            defer Libclang.macro_eval_free(ev)
+            if ev.kind == 1 && ev.i_val == 1234567 {
+                saw_sentinel = true
+            }
+            continue
+        }
+        if parse_probe_index(sp) is .Some(c_idx) {
+            if c_idx >= start && c_idx < end {
+                let ev = Libclang.eval_var_cursor(ch)
+                if eval_to_constant_value(ev) is .Some(val) {
+                    if !evaluated.contains(c_idx) {
+                        evaluated.insert(c_idx, move val)
+                    }
+                }
+            }
+        }
+    }
+
+    if saw_sentinel {
+        for i in start..end {
+            if evaluated.lookup(i) is .Some(val) {
+                let cand = ctx.macro_cands[i]
+                let _ = upsert_constant_value(
+                    cand.name.clone(),
+                    cand.usr.clone(),
+                    cand.origin,
+                    move val.clone(),
+                    true,
+                    mut ctx,
+                )
+            }
+        }
+        return
+    }
+
+    // If an unbalanced macro wedged Clang's parser before `__bg_probe_sentinel`,
+    // recursively bisect the slice to isolate only the toxic definition.
+    let count = end - start
+    if count <= 1 {
+        return
+    }
+    let mid = start + count / 2
+    probe_macro_range(idx, include_target, virtual_path, probe_args, start, mid, mut ctx)?
+    probe_macro_range(idx, include_target, virtual_path, probe_args, mid, end, mut ctx)?
+}
+
+priv fn probe_macro_expressions(
+    idx: Index,
+    header_path: str,
+    options: ParseOptions,
+    mut ctx: TranslateCtx,
+) needs { Libclang, std.mem.Arena } fails { Error } {
+    let pair = probe_header_include_and_virtual(header_path)
+    let include_target = escape_c_include_literal(pair.0)
+    let virtual_path = pair.1
+    let probe_args = build_probe_clang_args(options.clang_args)
+    probe_macro_range(
+        idx,
+        include_target,
+        virtual_path,
+        probe_args,
+        0,
+        ctx.macro_cands.len(),
+        mut ctx,
+    )?
 }
 
 /// Parses a single C numeric or plain string literal token into a `ConstantValue`.
