@@ -1,0 +1,21 @@
+Package {
+    name: "libuv_demo"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    src: "src"
+    entry: "libuv_demo.main"
+    caps: [.Stdio]
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "uv_*",
+            "calloc",
+            "free",
+        ]
+        common: Link {
+            libs: [
+                "uv",
+            ]
+        }
+    }
+}

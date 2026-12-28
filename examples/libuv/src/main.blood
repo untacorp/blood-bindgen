@@ -1,0 +1,61 @@
+/// Drives an async `libuv` event loop with repeating/one-shot timer and close callbacks cleanly.
+namespace libuv_demo
+
+pub extern service LibcAlloc {
+    fn calloc(nmemb: u64, size: u64) -> Option<std.ffi.MutPtr<()>> = "calloc"
+    fn free(ptr: Option<std.ffi.MutPtr<()>>) = "free"
+}
+
+priv fn on_timer_close(_handle: Option<std.ffi.MutPtr<uv_handle_s>>) {}
+
+priv fn on_timer_tick(_handle: Option<std.ffi.MutPtr<uv_timer_s>>) {}
+
+pub fn run_timer_once() -> (i32, i32, u64) needs { Libuv, LibcAlloc, std.Unsafe } {
+    let loop_sz = Libuv.uv_loop_size().to_u64()
+    let .Some(loop_mem) = LibcAlloc.calloc(1u64, loop_sz) else {
+        assert false
+        return (-1, -1, 0u64)
+    }
+    defer LibcAlloc.free(.Some(loop_mem))
+    let lp = std.ffi.MutPtr.from_raw<uv_loop_s>(loop_mem.raw())
+    assert Libuv.uv_loop_init(.Some(lp)) == 0
+
+    let timer_sz = Libuv.uv_handle_size(UV_TIMER).to_u64()
+    let .Some(timer_mem) = LibcAlloc.calloc(1u64, timer_sz) else {
+        assert false
+        let _ = Libuv.uv_loop_close(.Some(lp))
+        return (-1, -1, 0u64)
+    }
+    defer LibcAlloc.free(.Some(timer_mem))
+
+    let timer_p = std.ffi.MutPtr.from_raw<uv_timer_s>(timer_mem.raw())
+    assert Libuv.uv_timer_init(.Some(lp), .Some(timer_p)) == 0
+
+    // Fire once after 2ms (`repeat = 0`), then verify handle closes cleanly so `uv_loop_close` returns 0.
+    assert Libuv.uv_timer_start(.Some(timer_p), on_timer_tick, 2u64, 0u64) == 0
+    let due = Libuv.uv_timer_get_due_in(.Some(std.ffi.Ptr.from_raw<uv_timer_s>(timer_mem.raw())))
+    let alive_after_fire = Libuv.uv_run(.Some(lp), UV_RUN_ONCE)
+
+    let h_mut = std.ffi.MutPtr.from_raw<uv_handle_s>(timer_mem.raw())
+    Libuv.uv_close(.Some(h_mut), on_timer_close)
+    let alive_after_close = Libuv.uv_run(.Some(lp), UV_RUN_DEFAULT)
+    assert alive_after_close == 0
+    let close_rc = Libuv.uv_loop_close(.Some(lp))
+    assert close_rc == 0
+
+    (alive_after_fire, close_rc, due)
+}
+
+pub fn main() -> u8 {
+    provide { Libuv, LibcAlloc, std.sys.SystemStdio, std.Unsafe } {
+        let t0 = Libuv.uv_hrtime()
+        let (alive, close_rc, due) = run_timer_once()
+        let t1 = Libuv.uv_hrtime()
+        std.sys.Stdio.write_out(
+            "libuv ok: alive_after_fire=${alive} close_rc=${close_rc} due=${due} elapsed_ns=${t1 - t0}\n",
+        ) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

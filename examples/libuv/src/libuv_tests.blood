@@ -1,0 +1,16 @@
+namespace libuv_demo
+
+test "libuv runs timer handle to completion, closes handle, and closes loop cleanly" {
+    provide { Libuv, LibcAlloc, std.Unsafe } {
+        let t0 = Libuv.uv_hrtime()
+        assert t0 > 0u64
+
+        let (alive, close_rc, due) = run_timer_once()
+        assert alive == 0
+        assert close_rc == 0
+        assert due <= 2u64
+        assert Libuv.uv_hrtime() >= t0
+        assert Libuv.uv_loop_size().to_u64() == std.mem.size_of<uv_loop_s>()
+        assert Libuv.uv_version() >= 65536u32
+    }
+}

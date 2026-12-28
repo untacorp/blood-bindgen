@@ -1,0 +1,23 @@
+namespace expat_demo
+
+test "expat streams chunked XML with callbacks and detects malformed tags without std.Unsafe" {
+    provide { Expat } {
+        let ok_chunks: [str] = [
+            "<root>\n",
+            "  <item>alpha</item>\n",
+            "  <item>beta</item>\n",
+            "</root>",
+        ]
+        let (st, lines, _bytes) = parse_xml_chunks(ok_chunks)
+        assert st == XML_STATUS_OK
+        assert lines == 4u64
+
+        let bad_chunks: [str] = ["<root><open>\n</root>"]
+        let (bad_st, bad_line, _) = parse_xml_chunks(bad_chunks)
+        assert bad_st == XML_STATUS_ERROR
+        assert bad_line == 2u64
+
+        let ver = Expat.XML_ExpatVersionInfo()
+        assert ver.major >= 2
+    }
+}

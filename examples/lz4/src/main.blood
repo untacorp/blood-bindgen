@@ -1,0 +1,53 @@
+/// Compresses and decompresses UTF-8 payloads using system `liblz4` without `std.Unsafe`.
+namespace lz4_demo
+
+pub fn roundtrip_lz4(input: str) -> Vec<u8> needs { Lz4 } {
+    assert input.len() <= LZ4_MAX_INPUT_SIZE.to_u64()
+    let src_len = input.len().to_i32()
+    let max_dst = Lz4.LZ4_compressBound(src_len)
+    assert max_dst > 0
+
+    let compressed: Vec<u8> = Vec.filled(max_dst.to_u64(), 0u8)
+    let written = Lz4.LZ4_compress_default(.Some(input), mut compressed, src_len, max_dst)
+    assert written > 0
+
+    let restored: Vec<u8> = Vec.filled(input.len(), 0u8)
+    let frame = compressed.slice(0, written.to_u64())
+    let decoded_n = Lz4.LZ4_decompress_safe(.Some(frame), mut restored, written, src_len)
+    assert decoded_n == src_len
+    restored
+}
+
+pub fn main() -> u8 {
+    provide { Lz4, std.sys.SystemStdio } {
+        let sample = "Pure Blood v0.0.25 calling liblz4 via @ptr slices with zero std.Unsafe! Pure Blood v0.0.25 calling liblz4!"
+        let src_len = sample.len().to_i32()
+        let max_dst = Lz4.LZ4_compressBound(src_len)
+        let compressed: Vec<u8> = Vec.filled(max_dst.to_u64(), 0u8)
+        let comp_len = Lz4.LZ4_compress_default(.Some(sample), mut compressed, src_len, max_dst)
+        if comp_len <= 0 {
+            std.sys.Stdio.eprintln("lz4 compress failed")
+            return 1u8
+        }
+
+        let restored = roundtrip_lz4(sample)
+        let restored_str = std.text.from_utf8(restored) catch {
+            std.Malformed => {
+                std.sys.Stdio.eprintln("invalid utf-8 from lz4 decompress")
+                return 1u8
+            }
+        }
+        if restored_str != sample {
+            std.sys.Stdio.eprintln("lz4 roundtrip mismatch")
+            return 1u8
+        }
+
+        let ver = Lz4.LZ4_versionNumber()
+        std.sys.Stdio.write_out(
+            "lz4 v${ver} roundtrip ok: ${sample.len()} -> ${comp_len} -> ${restored_str.len()} bytes\n",
+        ) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

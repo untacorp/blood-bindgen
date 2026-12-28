@@ -1,0 +1,112 @@
+/// Encodes and decodes RGBA images in memory using system `libpng` (`png_image` simplified API).
+namespace png_demo
+
+pub extern service LibcAlloc {
+    fn calloc(nmemb: u64, size: u64) -> Option<std.ffi.MutPtr<()>> = "calloc"
+    fn free(ptr: Option<std.ffi.MutPtr<()>>) = "free"
+}
+
+// `png_image` field byte offsets (verified against `png.h` on LP64):
+// 0: opaque (8B), 8: version (u32), 12: width (u32), 16: height (u32), 20: format (u32)
+priv fn write_png_image_u32(base: std.ffi.MutPtr<()>, byte_off: u64, val: u32) needs { std.Unsafe } {
+    let fp = std.ffi.MutPtr.from_raw<u32>(base.raw() + byte_off)
+    std.ffi.MutPtr.write(fp, val)
+}
+
+priv fn read_png_image_u32(base: std.ffi.MutPtr<()>, byte_off: u64) -> u32 needs { std.Unsafe } {
+    let fp = std.ffi.MutPtr.from_raw<u32>(base.raw() + byte_off)
+    std.ffi.MutPtr.read(fp)
+}
+
+pub fn roundtrip_png_rgba(width: u32, height: u32, pixels: [u8]) -> (Vec<u8>, Vec<u8>) needs { Png, LibcAlloc, std.Unsafe } {
+    assert pixels.len() == (width.to_u64() * height.to_u64() * 4)
+
+    let .Some(w_raw) = LibcAlloc.calloc(1u64, std.mem.size_of<png_image>()) else {
+        assert false
+        return ([], [])
+    }
+    defer LibcAlloc.free(.Some(w_raw))
+    write_png_image_u32(w_raw, 8u64, PNG_IMAGE_VERSION.to_u32())
+    write_png_image_u32(w_raw, 12u64, width)
+    write_png_image_u32(w_raw, 16u64, height)
+    write_png_image_u32(w_raw, 20u64, PNG_FORMAT_RGBA.to_u32())
+    let w_ptr = std.ffi.MutPtr.from_raw<png_image>(w_raw.raw())
+
+    let max_out: u64 = pixels.len() * 2 + 1024
+    let encoded: Vec<u8> = Vec.filled(max_out, 0u8)
+    let out_bytes: Vec<std.ffi.CSize> = [std.ffi.CSize.from_u64(max_out)]
+    let row_stride = (width * 4u32).to_i32()
+    let write_ok = Png.png_image_write_to_memory(
+        .Some(w_ptr),
+        mut encoded,
+        mut out_bytes,
+        0,
+        .Some(pixels),
+        row_stride,
+        .None,
+    )
+    Png.png_image_free(.Some(w_ptr))
+    assert write_ok != 0
+    let png_len = out_bytes[0].to_u64()
+    assert png_len > 8
+    let png_frame = encoded.slice(0, png_len)
+    assert Png.png_sig_cmp(.Some(png_frame), std.ffi.CSize.from_u64(0u64), std.ffi.CSize.from_u64(8u64)) == 0
+
+    let .Some(r_raw) = LibcAlloc.calloc(1u64, std.mem.size_of<png_image>()) else {
+        assert false
+        return ([], [])
+    }
+    defer LibcAlloc.free(.Some(r_raw))
+    write_png_image_u32(r_raw, 8u64, PNG_IMAGE_VERSION.to_u32())
+    let r_ptr = std.ffi.MutPtr.from_raw<png_image>(r_raw.raw())
+
+    let beg_ok = Png.png_image_begin_read_from_memory(
+        .Some(r_ptr),
+        .Some(png_frame),
+        std.ffi.CSize.from_u64(png_len),
+    )
+    assert beg_ok != 0
+    assert read_png_image_u32(r_raw, 12u64) == width
+    assert read_png_image_u32(r_raw, 16u64) == height
+    write_png_image_u32(r_raw, 20u64, PNG_FORMAT_RGBA.to_u32())
+
+    let decoded: Vec<u8> = Vec.filled(pixels.len(), 0u8)
+    let fin_ok = Png.png_image_finish_read(
+        .Some(r_ptr),
+        .None,
+        mut decoded,
+        row_stride,
+        .None,
+    )
+    Png.png_image_free(.Some(r_ptr))
+    assert fin_ok != 0
+    (png_frame, decoded)
+}
+
+pub fn main() -> u8 {
+    provide { Png, LibcAlloc, std.sys.SystemStdio, std.Unsafe } {
+        let pixels: Vec<u8> = []
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                pixels.push(x * 60u8)
+                pixels.push(y * 60u8)
+                pixels.push(128u8)
+                pixels.push(255u8)
+            }
+        }
+        let (encoded, decoded) = roundtrip_png_rgba(4u32, 4u32, pixels.view_of())
+        for i in 0..pixels.len() {
+            if decoded[i] != pixels[i] {
+                std.sys.Stdio.eprintln("png pixel mismatch at ${i}")
+                return 1u8
+            }
+        }
+        let ver = Png.png_access_version_number()
+        std.sys.Stdio.write_out(
+            "png v${ver} (${PNG_LIBPNG_VER_STRING}) ok: 4x4 RGBA (${pixels.len()}B) -> ${encoded.len()}B PNG -> ${decoded.len()}B\n",
+        ) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

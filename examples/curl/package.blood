@@ -1,0 +1,28 @@
+Package {
+    name: "curl_demo"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    src: "src"
+    entry: "curl_demo.main"
+    caps: [.Stdio]
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "curl_*",
+            "blood_wrap_*",
+            "calloc",
+            "free",
+        ]
+        common: Link {
+            c_sources: [
+                "native/wrappers.c",
+            ]
+            c_flags: [
+                "-std=gnu11",
+            ]
+            libs: [
+                "curl",
+            ]
+        }
+    }
+}

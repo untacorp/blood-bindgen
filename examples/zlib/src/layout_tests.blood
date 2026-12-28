@@ -1,0 +1,13 @@
+/// Auto-generated Blood ABI layout verification tests.
+namespace zlib_demo
+
+test "generated ABI layouts match C" {
+    assert std.mem.size_of<internal_state>() == 8
+    assert std.mem.align_of<internal_state>() == 8
+    assert std.mem.size_of<z_stream_s>() == 112
+    assert std.mem.align_of<z_stream_s>() == 8
+    assert std.mem.size_of<gz_header_s>() == 80
+    assert std.mem.align_of<gz_header_s>() == 8
+    assert std.mem.size_of<gzFile_s>() == 24
+    assert std.mem.align_of<gzFile_s>() == 8
+}

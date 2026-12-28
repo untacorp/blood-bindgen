@@ -1,0 +1,38 @@
+namespace curl_demo
+
+test "libcurl parses URLs, specializes variadic curl_easy_setopt wrappers, and rejects bad URLs" {
+    provide { Curl, LibcAlloc, std.mem.Arena, std.Unsafe } {
+        assert Curl.curl_global_init(std.ffi.CLong.from_i64(CURL_GLOBAL_DEFAULT)) == CURLE_OK
+        defer Curl.curl_global_cleanup()
+
+        let (scheme, host, path, query) = parse_url_components("https://example.org/api/v1?q=blood")
+        assert scheme == "https"
+        assert host == "example.org"
+        assert path == "/api/v1"
+        assert query == "q=blood"
+
+        let .Some(u) = Curl.curl_url() else {
+            assert false
+            return
+        }
+        defer Curl.curl_url_cleanup(.Some(u))
+        assert Curl.curl_url_set(.Some(u), CURLUPART_URL, .Some(std.ffi.cstr_static("://not-a-valid-url")), 0u32) != CURLUE_OK
+
+        let .Some(easy) = Curl.curl_easy_init() else {
+            assert false
+            return
+        }
+        defer Curl.curl_easy_cleanup(.Some(easy))
+        assert Curl.curl_easy_setopt_cstr(.Some(easy), CURLOPT_URL, .Some(std.ffi.cstr_static("https://example.org/"))) == CURLE_OK
+        assert Curl.curl_easy_setopt_long(.Some(easy), CURLOPT_FOLLOWLOCATION, std.ffi.CLong.from_i64(1)) == CURLE_OK
+
+        let .Some(esc) = Curl.curl_easy_escape(.Some(easy), .Some(std.ffi.cstr_static("a b/c")), 5) else {
+            assert false
+            return
+        }
+        let esc_txt = read_i8_mut_cstr(esc)
+        Curl.curl_free(.Some(std.ffi.MutPtr.from_raw<()>(esc.raw())))
+        assert esc_txt == "a%20b%2Fc"
+        assert LIBCURL_VERSION_MAJOR >= 7
+    }
+}

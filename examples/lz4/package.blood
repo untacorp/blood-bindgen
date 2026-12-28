@@ -1,0 +1,19 @@
+Package {
+    name: "lz4_demo"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    src: "src"
+    entry: "lz4_demo.main"
+    caps: [.Stdio]
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "LZ4_*",
+        ]
+        common: Link {
+            libs: [
+                "lz4",
+            ]
+        }
+    }
+}

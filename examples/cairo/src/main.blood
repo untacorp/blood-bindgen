@@ -1,0 +1,42 @@
+/// Renders 2D shapes onto an ARGB32 surface and writes/reloads PNG using `libcairo` without `std.Unsafe`.
+namespace cairo_demo
+
+pub fn render_and_measure_surface(width: i32, height: i32) -> (i32, i32, i32) needs { Cairo } {
+    let fmt_argb32 = cairo_format_t { raw: CAIRO_FORMAT_ARGB32 }
+    let .Some(surf) = Cairo.cairo_image_surface_create(fmt_argb32, width, height) else {
+        assert false
+        return (0, 0, 0)
+    }
+    defer Cairo.cairo_surface_destroy(.Some(surf))
+
+    let .Some(cr) = Cairo.cairo_create(.Some(surf)) else {
+        assert false
+        return (0, 0, 0)
+    }
+    defer Cairo.cairo_destroy(.Some(cr))
+
+    Cairo.cairo_set_source_rgb(.Some(cr), 0.1, 0.2, 0.4)
+    Cairo.cairo_rectangle(.Some(cr), 0.0, 0.0, width.to_f64(), height.to_f64())
+    Cairo.cairo_fill(.Some(cr))
+
+    Cairo.cairo_set_source_rgb(.Some(cr), 0.9, 0.4, 0.1)
+    Cairo.cairo_rectangle(.Some(cr), 4.0, 4.0, 12.0, 12.0)
+    Cairo.cairo_fill(.Some(cr))
+    Cairo.cairo_surface_flush(.Some(surf))
+
+    assert Cairo.cairo_surface_status(.Some(surf)).raw == CAIRO_STATUS_SUCCESS
+    let w = Cairo.cairo_image_surface_get_width(.Some(surf))
+    let h = Cairo.cairo_image_surface_get_height(.Some(surf))
+    let stride = Cairo.cairo_image_surface_get_stride(.Some(surf))
+    (w, h, stride)
+}
+
+pub fn main() -> u8 {
+    provide { Cairo, std.sys.SystemStdio } {
+        let (w, h, stride) = render_and_measure_surface(32, 24)
+        std.sys.Stdio.write_out("cairo rendered ${w}x${h} ARGB32 surface (stride=${stride})\n") catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

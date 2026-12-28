@@ -1,0 +1,30 @@
+/// Demonstrates calling C++17 `extern "C"` ABI exports parsed from a `.hpp` header without `std.Unsafe`.
+namespace cpp_extern_c_demo
+
+pub fn run_ring(scale: i64, values: [i32]) -> (RingStatus, RingSummary) needs { RingApi } {
+    let .Some(ctx) = RingApi.ring_create(scale) else {
+        return (RING_ERR_BAD_SIZE, RingSummary { count: 0u32, scaled_sum: 0 })
+    }
+    defer RingApi.ring_destroy(.Some(ctx))
+
+    let out_buf: Vec<RingSummary> = [RingSummary { count: 0u32, scaled_sum: 0 }]
+    let status = RingApi.ring_compute(.Some(ctx), .Some(values), values.len().to_u32(), mut out_buf)
+    (status, out_buf[0])
+}
+
+pub fn main() -> u8 {
+    provide { RingApi, std.sys.SystemStdio } {
+        let vals: [i32] = [2, 3, 4, 5]
+        let (status, summary) = run_ring(10, vals)
+        if status != RING_OK {
+            std.sys.Stdio.eprintln("ring_compute failed")
+            return 1u8
+        }
+        std.sys.Stdio.write_out(
+            "cpp_extern_c api=v${RING_API_VERSION} count=${summary.count} scaled_sum=${summary.scaled_sum}\n",
+        ) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

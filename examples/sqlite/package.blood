@@ -1,0 +1,21 @@
+Package {
+    name: "sqlite_demo"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    src: "src"
+    entry: "sqlite_demo.main"
+    caps: [.Stdio]
+    test_caps: []
+    ffi: Ffi {
+        symbols: [
+            "sqlite3_*",
+            "calloc",
+            "free",
+        ]
+        common: Link {
+            libs: [
+                "sqlite3",
+            ]
+        }
+    }
+}

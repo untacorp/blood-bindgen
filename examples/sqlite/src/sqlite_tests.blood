@@ -1,0 +1,17 @@
+namespace sqlite_demo
+
+test "sqlite executes queries, binds parameters, fires callbacks, and rejects invalid SQL" {
+    provide { Sqlite, LibcAlloc, std.mem.Arena, std.Unsafe } {
+        let (rows, sum_score, label) = query_items_demo()
+        assert rows == 2
+        assert sum_score == 100
+        assert label == "blood-bindgen"
+
+        let db = open_memory_db()
+        defer {
+            let _ = Sqlite.sqlite3_close(.Some(db))
+        }
+        assert exec_sql_ok(db, "SELECT * FROM nonexistent_table;") != SQLITE_OK.to_i32()
+        assert Sqlite.sqlite3_libversion_number() >= 3_000_000
+    }
+}

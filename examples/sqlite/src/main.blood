@@ -1,0 +1,136 @@
+/// Exercises in-memory `sqlite3` SQL execution, parameterized queries, and C->Blood row callbacks.
+namespace sqlite_demo
+
+pub extern service LibcAlloc {
+    fn calloc(nmemb: u64, size: u64) -> Option<std.ffi.MutPtr<()>> = "calloc"
+    fn free(ptr: Option<std.ffi.MutPtr<()>>) = "free"
+}
+
+priv fn read_u8_cstr(p: std.ffi.Ptr<u8>) -> str needs { std.Unsafe } {
+    let b = std.bytes.Bytes.with_capacity(32)
+    let i: u64 = 0
+    loop {
+        let ch = std.ffi.Ptr.read_at(p, i)
+        if ch == 0u8 {
+            break
+        }
+        b.push_byte(ch)
+        i += 1
+    }
+    b.to_str() catch { std.Malformed => "<invalid-utf8>" }
+}
+
+// Demonstrates C->Blood callback abort control: returning 0 continues; non-zero aborts execution.
+priv fn exec_abort_on_sentinel_cb(
+    _ctx: Option<std.ffi.MutPtr<()>>,
+    argc: i32,
+    _argv: Option<std.ffi.MutPtr<u64>>,
+    _col_names: Option<std.ffi.MutPtr<u64>>,
+) -> i32 {
+    if argc <= 0 { 1 } else { 0 }
+}
+
+priv fn exec_always_abort_cb(
+    _ctx: Option<std.ffi.MutPtr<()>>,
+    _argc: i32,
+    _argv: Option<std.ffi.MutPtr<u64>>,
+    _col_names: Option<std.ffi.MutPtr<u64>>,
+) -> i32 {
+    1
+}
+
+priv fn open_memory_db() -> sqlite3 needs { Sqlite, LibcAlloc, std.mem.Arena, std.Unsafe } {
+    let .Some(raw_slot) = LibcAlloc.calloc(1u64, 8u64) else {
+        assert false
+        return sqlite3 { raw: 0u64 }
+    }
+    defer LibcAlloc.free(.Some(raw_slot))
+
+    let slot = std.ffi.MutPtr.from_raw<u64>(raw_slot.raw())
+    let rc = Sqlite.sqlite3_open(.Some(std.ffi.cstr_static(":memory:")), .Some(slot))
+    assert rc == SQLITE_OK.to_i32()
+    let handle_addr = std.ffi.MutPtr.read(slot)
+    assert handle_addr != 0u64
+    sqlite3 { raw: handle_addr }
+}
+
+priv fn exec_sql_ok(db: sqlite3, sql: str) -> i32 needs { Sqlite, std.mem.Arena } {
+    let c_sql = std.ffi.CStr.from_str(sql) catch {
+        std.Malformed => return SQLITE_ERROR.to_i32()
+    }
+    Sqlite.sqlite3_exec(.Some(db), .Some(c_sql), exec_abort_on_sentinel_cb, .None, .None)
+}
+
+priv fn prepare_sql(db: sqlite3, sql: str) -> sqlite3_stmt needs { Sqlite, LibcAlloc, std.mem.Arena, std.Unsafe } {
+    let .Some(raw_slot) = LibcAlloc.calloc(1u64, 8u64) else {
+        assert false
+        return sqlite3_stmt { raw: 0u64 }
+    }
+    defer LibcAlloc.free(.Some(raw_slot))
+
+    let slot = std.ffi.MutPtr.from_raw<u64>(raw_slot.raw())
+    let c_sql = std.ffi.CStr.from_str(sql) catch {
+        std.Malformed => {
+            assert false
+            return sqlite3_stmt { raw: 0u64 }
+        }
+    }
+    let rc = Sqlite.sqlite3_prepare_v2(.Some(db), .Some(c_sql), -1, .Some(slot), .None)
+    assert rc == SQLITE_OK.to_i32()
+    let stmt_addr = std.ffi.MutPtr.read(slot)
+    assert stmt_addr != 0u64
+    sqlite3_stmt { raw: stmt_addr }
+}
+
+priv fn noop_destructor(_p: Option<std.ffi.MutPtr<()>>) {}
+
+pub fn query_items_demo() -> (i64, i64, str) needs { Sqlite, LibcAlloc, std.mem.Arena, std.Unsafe } {
+    let db = open_memory_db()
+    defer {
+        let _ = Sqlite.sqlite3_close(.Some(db))
+    }
+
+    assert exec_sql_ok(db, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);") == SQLITE_OK.to_i32()
+
+    let ins = prepare_sql(db, "INSERT INTO items (id, name, score) VALUES (?, ?, ?);")
+    let _ = Sqlite.sqlite3_bind_int64(.Some(ins), 1, 1)
+    let _ = Sqlite.sqlite3_bind_text(.Some(ins), 2, .Some(std.ffi.cstr_static("blood-bindgen")), -1, noop_destructor)
+    let _ = Sqlite.sqlite3_bind_int64(.Some(ins), 3, 42)
+    assert Sqlite.sqlite3_step(.Some(ins)) == SQLITE_DONE.to_i32()
+    let _ = Sqlite.sqlite3_finalize(.Some(ins))
+
+    let ins2 = prepare_sql(db, "INSERT INTO items (id, name, score) VALUES (2, 'pure-blood', 58);")
+    assert Sqlite.sqlite3_step(.Some(ins2)) == SQLITE_DONE.to_i32()
+    let _ = Sqlite.sqlite3_finalize(.Some(ins2))
+
+    assert exec_sql_ok(db, "SELECT id, name, score FROM items ORDER BY id;") == SQLITE_OK.to_i32()
+    assert Sqlite.sqlite3_exec(.Some(db), .Some(std.ffi.cstr_static("SELECT 1;")), exec_always_abort_cb, .None, .None) == SQLITE_ABORT.to_i32()
+
+    let sel = prepare_sql(db, "SELECT COUNT(*), SUM(score), MIN(name) FROM items;")
+    assert Sqlite.sqlite3_step(.Some(sel)) == SQLITE_ROW.to_i32()
+    let row_cnt = Sqlite.sqlite3_column_int64(.Some(sel), 0)
+    let sum_score = Sqlite.sqlite3_column_int64(.Some(sel), 1)
+    let label = match Sqlite.sqlite3_column_text(.Some(sel), 2) {
+        .Some(p) => read_u8_cstr(p)
+        .None => ""
+    }
+    let _ = Sqlite.sqlite3_finalize(.Some(sel))
+
+    (row_cnt, sum_score, label)
+}
+
+pub fn main() -> u8 {
+    provide { Sqlite, LibcAlloc, std.mem.Arena, std.sys.SystemStdio, std.Unsafe } {
+        let (rows, sum_score, label) = query_items_demo()
+        let ver = match Sqlite.sqlite3_libversion() {
+            .Some(vp) => read_u8_cstr(std.ffi.Ptr.from_raw<u8>(vp.raw()))
+            .None => "?"
+        }
+        std.sys.Stdio.write_out(
+            "sqlite ${ver} ok: rows=${rows} total_score=${sum_score} top=${label}\n",
+        ) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}

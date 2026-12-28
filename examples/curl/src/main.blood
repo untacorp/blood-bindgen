@@ -1,0 +1,94 @@
+/// Exercises `libcurl` URL API, handle option specialization (`--wrap-c --variadic`), and escaping offline.
+namespace curl_demo
+
+pub extern service LibcAlloc {
+    fn calloc(nmemb: u64, size: u64) -> Option<std.ffi.MutPtr<()>> = "calloc"
+    fn free(ptr: Option<std.ffi.MutPtr<()>>) = "free"
+}
+
+priv fn read_i8_mut_cstr(p: std.ffi.MutPtr<i8>) -> str needs { std.Unsafe } {
+    let cp = std.ffi.Ptr.as_const(std.ffi.MutPtr.from_raw<u8>(p.raw()))
+    let b = std.bytes.Bytes.with_capacity(32)
+    let i: u64 = 0
+    loop {
+        let ch = std.ffi.Ptr.read_at(cp, i)
+        if ch == 0u8 {
+            break
+        }
+        b.push_byte(ch)
+        i += 1
+    }
+    b.to_str() catch { std.Malformed => "<invalid-utf8>" }
+}
+
+priv fn curl_u_part(u: Curl_URL, part: CURLUPart) -> str needs { Curl, LibcAlloc, std.Unsafe } {
+    let .Some(slot_raw) = LibcAlloc.calloc(1u64, 8u64) else {
+        assert false
+        return ""
+    }
+    defer LibcAlloc.free(.Some(slot_raw))
+    let slot = std.ffi.MutPtr.from_raw<u64>(slot_raw.raw())
+    let rc = Curl.curl_url_get(.Some(u), part, .Some(slot), 0u32)
+    assert rc == CURLUE_OK
+    let addr = std.ffi.MutPtr.read(slot)
+    assert addr != 0u64
+    let mp = std.ffi.MutPtr.from_raw<i8>(addr)
+    let txt = read_i8_mut_cstr(mp)
+    Curl.curl_free(.Some(std.ffi.MutPtr.from_raw<()>(addr)))
+    txt
+}
+
+pub fn parse_url_components(url: str) -> (str, str, str, str) needs { Curl, LibcAlloc, std.mem.Arena, std.Unsafe } {
+    let .Some(u) = Curl.curl_url() else {
+        assert false
+        return ("", "", "", "")
+    }
+    defer Curl.curl_url_cleanup(.Some(u))
+
+    let c_url = std.ffi.CStr.from_str(url) catch {
+        std.Malformed => {
+            assert false
+            return ("", "", "", "")
+        }
+    }
+    assert Curl.curl_url_set(.Some(u), CURLUPART_URL, .Some(c_url), 0u32) == CURLUE_OK
+
+    (
+        curl_u_part(u, CURLUPART_SCHEME),
+        curl_u_part(u, CURLUPART_HOST),
+        curl_u_part(u, CURLUPART_PATH),
+        curl_u_part(u, CURLUPART_QUERY),
+    )
+}
+
+pub fn main() -> u8 {
+    provide { Curl, LibcAlloc, std.mem.Arena, std.sys.SystemStdio, std.Unsafe } {
+        assert Curl.curl_global_init(std.ffi.CLong.from_i64(CURL_GLOBAL_DEFAULT)) == CURLE_OK
+        defer Curl.curl_global_cleanup()
+
+        let (scheme, host, path, query) = parse_url_components("https://blood-lang.org/docs/ffi?mode=abi")
+
+        let .Some(easy) = Curl.curl_easy_init() else {
+            std.sys.Stdio.eprintln("curl_easy_init failed")
+            return 1u8
+        }
+        defer Curl.curl_easy_cleanup(.Some(easy))
+
+        assert Curl.curl_easy_setopt_cstr(.Some(easy), CURLOPT_URL, .Some(std.ffi.cstr_static("https://blood-lang.org/"))) == CURLE_OK
+        assert Curl.curl_easy_setopt_long(.Some(easy), CURLOPT_FOLLOWLOCATION, std.ffi.CLong.from_i64(1)) == CURLE_OK
+
+        let .Some(esc_p) = Curl.curl_easy_escape(.Some(easy), .Some(std.ffi.cstr_static("blood + C")), 9) else {
+            std.sys.Stdio.eprintln("curl_easy_escape failed")
+            return 1u8
+        }
+        let escaped = read_i8_mut_cstr(esc_p)
+        Curl.curl_free(.Some(std.ffi.MutPtr.from_raw<()>(esc_p.raw())))
+
+        std.sys.Stdio.write_out(
+            "curl parsed=${scheme}://${host}${path}?${query} escaped=${escaped}\n",
+        ) catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        0u8
+    }
+}
