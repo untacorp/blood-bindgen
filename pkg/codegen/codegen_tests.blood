@@ -726,3 +726,146 @@ test "manifest snippet emits deduplicated Link config and filters unsafe lib dir
     assert !bundle.manifest_snippet.contains("\"-L/opt/custom/unsafe\"")
     assert bundle.manifest_snippet.contains("omitted from `ld_flags`")
 }
+
+test "glob_match and --slice map const/mut buffers to @ptr slices and flag invalid/unmatched patterns" {
+    assert glob_match("ZSTD_*.src", "ZSTD_compress.src")
+    assert glob_match("?oo_bar", "foo_bar")
+    assert !glob_match("ZSTD_*", "LZ4_compress")
+
+    let unit = bindgen.ir.TranslationUnit.new("slice_demo.h")
+    let f = unit.intern_file("slice_demo.h")
+    let origin = bindgen.ir.SourceOrigin { file: f, line: 1, col: 1, is_system_header: false, is_main_file: true }
+
+    let void_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .Void },
+        layout: .None,
+        c_spelling: "void",
+    })
+    let size_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .SizeT },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "size_t",
+    })
+    let f64_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .F64 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "double",
+    })
+    let const_void_ptr = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer {
+            pointee: void_ty,
+            pointee_qual: bindgen.ir.Qualifiers { is_const: true },
+        },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const void *",
+    })
+    let mut_void_ptr = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer {
+            pointee: void_ty,
+            pointee_qual: bindgen.ir.Qualifiers {},
+        },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "void *",
+    })
+
+    let pt_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("Vec2"),
+        usr: "c:@S@Vec2",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("x"), ty: f64_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+                bindgen.ir.RecordField { name: .Some("y"), ty: f64_ty, offset_bits: 64, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, true)
+    let pt_ref = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: pt_id },
+        layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 8 }),
+        c_spelling: "struct Vec2",
+    })
+    let const_pt_ptr = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: pt_ref, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const struct Vec2 *",
+    })
+
+    let opaque_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("OpaqueCtx"),
+        usr: "c:@S@OpaqueCtx",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: false,
+            is_packed: false,
+            layout: .None,
+            fields: [],
+        }),
+    }, true)
+    let opaque_ref = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: opaque_id },
+        layout: .None,
+        c_spelling: "struct OpaqueCtx",
+    })
+    let opaque_ptr = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: opaque_ref, pointee_qual: bindgen.ir.Qualifiers {} },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "struct OpaqueCtx *",
+    })
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("copy_bytes"),
+        usr: "c:@F@copy_bytes",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "copy_bytes",
+            ret_ty: size_ty,
+            params: [
+                bindgen.ir.ParamDecl { name: .Some("dst"), ty: mut_void_ptr },
+                bindgen.ir.ParamDecl { name: .Some("src"), ty: const_void_ptr },
+                bindgen.ir.ParamDecl { name: .Some("n"), ty: size_ty },
+            ],
+            is_variadic: false,
+            conv: bindgen.ir.CallingConv.C,
+        }),
+    }, true)
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("sum_pts"),
+        usr: "c:@F@sum_pts",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "sum_pts",
+            ret_ty: f64_ty,
+            params: [
+                bindgen.ir.ParamDecl { name: .Some("pts"), ty: const_pt_ptr },
+                bindgen.ir.ParamDecl { name: .Some("ctx"), ty: opaque_ptr },
+            ],
+            is_variadic: false,
+            conv: bindgen.ir.CallingConv.C,
+        }),
+    }, true)
+
+    let ok_bundle = generate(unit, EmitConfig {
+        slice_params: ["copy_bytes.dst", "copy_bytes.src", "sum_pts.pts"],
+    })
+    assert ok_bundle.diagnostics.len() == 0
+    assert ok_bundle.blood_source.contains("fn copy_bytes(@ptr mut dst: [u8], @ptr src: Option<[u8]>, n: std.ffi.CSize) -> std.ffi.CSize")
+    assert ok_bundle.blood_source.contains("fn sum_pts(@ptr pts: Option<[Vec2]>, ctx: Option<OpaqueCtx>) -> f64")
+
+    // Invalid syntax + unmatched pattern + opaque/scalar slice attempts must emit diagnostics cleanly.
+    let bad_bundle = generate(unit, EmitConfig {
+        slice_params: ["missing_dot", "nope.arg", "sum_pts.ctx", "copy_bytes.n"],
+    })
+    assert bad_bundle.diagnostics.len() == 4
+    assert !bad_bundle.blood_source.contains("fn copy_bytes")
+    assert !bad_bundle.blood_source.contains("fn sum_pts")
+}
