@@ -53,6 +53,15 @@ pub struct Args {
     @cli.Command(long: "clang-arg", value_name: "ARG", help: "Forward an extra raw argument to libclang and --verify (e.g. --clang-arg=-pthread)")
     pub clang_arg: Vec<str>
 
+    @cli.Command(long: "pkg-config", value_name: "PKG", help: "Query compiler and linker flags from pkg-config for PKG")
+    pub pkg_config: Vec<str>
+
+    @cli.Command(short: "l", long: "lib", value_name: "LIB", help: "Add native library to generated manifest Link config (e.g. -l zstd)")
+    pub lib: Vec<str>
+
+    @cli.Command(short: "L", long: "lib-dir", value_name: "DIR", help: "Add library search directory to generated manifest Link config")
+    pub lib_dir: Vec<str>
+
     @cli.Command(long: "allow-prefix", value_name: "PATH", help: "Allow declarations from headers under PATH even inside system include dirs")
     pub allow_prefix: Vec<str>
 
@@ -138,6 +147,17 @@ priv fn format_invariant_error(err: bindgen.ir.InvariantError) -> str {
     }
 }
 
+priv fn merge_str_vecs(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in a {
+        out.push(x.clone())
+    }
+    for x in b {
+        out.push(x.clone())
+    }
+    out
+}
+
 pub fn run_with_args(args: Args) -> u8 needs {
     bindgen.clang.Libclang,
     std.mem.Arena,
@@ -146,13 +166,40 @@ pub fn run_with_args(args: Args) -> u8 needs {
     std.sys.Process,
     std.sys.Stdio,
 } {
+    let pkg_cfg = if args.pkg_config.len() > 0 {
+        let pkg_res: Result<PkgConfigResult, VerifyFailure> = try {
+            let r = query_pkg_config(args.pkg_config)?
+            .Ok(r)
+        } catch {
+            err => .Err(err)
+        }
+        match pkg_res {
+            .Ok(cfg) => cfg
+            .Err(VerifyFailure.ToolIo { message }) => {
+                std.sys.Stdio.eprintln("blood-bindgen: pkg-config error: ${message}")
+                return 1u8
+            }
+            .Err(VerifyFailure.CompilerRejected { stderr }) => {
+                std.sys.Stdio.eprintln("blood-bindgen: pkg-config failed: ${stderr}")
+                return 1u8
+            }
+        }
+    } else {
+        PkgConfigResult {}
+    }
+
+    let effective_inc = merge_str_vecs(pkg_cfg.include_dirs, args.include_dir)
+    let effective_isys = merge_str_vecs(pkg_cfg.isystem_dirs, args.isystem)
+    let effective_def = merge_str_vecs(pkg_cfg.defines, args.define)
+    let effective_extra = merge_str_vecs(pkg_cfg.extra_clang_args, args.clang_arg)
+
     let clang_args = build_clang_args(
         args.c_std,
-        args.include_dir,
-        args.isystem,
-        args.define,
+        effective_inc,
+        effective_isys,
+        effective_def,
         args.target,
-        args.clang_arg,
+        effective_extra,
     )
     let verify_clang_args: Vec<str> = []
     for a in clang_args {
@@ -205,6 +252,11 @@ pub fn run_with_args(args: Args) -> u8 needs {
         opaque_unsupported_structs: args.opaque_unsupported,
         include_system_decls: args.include_system || args.allow_prefix.len() > 0,
         manifest_symbol_globs: args.symbol_glob.clone(),
+        manifest_link: bindgen.codegen.ManifestLinkConfig {
+            libs: merge_str_vecs(pkg_cfg.libs, args.lib),
+            lib_dirs: merge_str_vecs(pkg_cfg.lib_dirs, args.lib_dir),
+            ld_flags: pkg_cfg.ld_flags,
+        },
     }
     let bundle = bindgen.codegen.generate(unit, emit_cfg)
 
