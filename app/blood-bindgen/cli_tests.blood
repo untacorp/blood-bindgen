@@ -50,6 +50,9 @@ test "end-to-end: generates Blood FFI, verifies C11 layout with clang, and execu
             target: .None,
             symbol_glob: [],
             slice: [],
+            wrap_c: .None,
+            wrap_prefix: "blood_wrap_",
+            variadic: [],
             no_macros: false,
             opaque_unsupported: false,
             include_system: false,
@@ -182,6 +185,9 @@ test "cli forwards -std=gnu11, --isystem, and --clang-arg consistently to libcla
             target: .None,
             symbol_glob: [],
             slice: [],
+            wrap_c: .None,
+            wrap_prefix: "blood_wrap_",
+            variadic: [],
             no_macros: false,
             opaque_unsupported: true,
             include_system: false,
@@ -250,6 +256,9 @@ test "cli manifest emits Link config from -l and -L accepted by blood check" {
             target: .None,
             symbol_glob: ["zlibVersion"],
             slice: [],
+            wrap_c: .None,
+            wrap_prefix: "blood_wrap_",
+            variadic: [],
             no_macros: false,
             opaque_unsupported: false,
             include_system: false,
@@ -336,6 +345,9 @@ test "end-to-end --slice generates safe @ptr slice calls without std.Unsafe" {
             target: .None,
             symbol_glob: [],
             slice: ["xor_copy.dst", "xor_copy.src"],
+            wrap_c: .None,
+            wrap_prefix: "blood_wrap_",
+            variadic: [],
             no_macros: false,
             opaque_unsupported: false,
             include_system: false,
@@ -362,6 +374,103 @@ test "end-to-end --slice generates safe @ptr slice calls without std.Unsafe" {
             std.sys.Nonzero { output } => {
                 let b = std.sys.Fs.read_text(std.path.join(src_dir, "bindings.blood"))?
                 std.sys.Stdio.eprintln("=== BINDINGS ===\n${b}\n=== ERR ===\n${output.stderr}\n${output.stdout}")
+                assert false
+                return
+            }
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert out.status is .Code(0)
+    }
+}
+
+test "end-to-end --wrap-c + --variadic compiles and executes inline, globals, and varargs in Blood" {
+    provide {
+        bindgen.clang.Libclang,
+        std.mem.Arena,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+    } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_wrap_e2e")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let pkg_dir = std.path.join(dir.path(), "wrap_pkg")
+        let src_dir = std.path.join(pkg_dir, "src")
+        let native_dir = std.path.join(pkg_dir, "native")
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(native_dir)?
+
+        let hdr = std.path.join(native_dir, "wrap_lib.h")
+        let c_src = std.path.join(native_dir, "wrap_lib.c")
+        std.sys.write_text(
+            hdr,
+            "#include <stdarg.h>\n#include <stdint.h>\nextern int32_t g_scale;\nstatic inline int32_t scale_add(int32_t a, int32_t b) { return (a + b) * g_scale; }\nint32_t accum_va(int32_t count, ...);\n",
+        )?
+        std.sys.write_text(
+            c_src,
+            "#include \"wrap_lib.h\"\nint32_t g_scale = 2;\nint32_t accum_va(int32_t count, ...) {\n    va_list ap;\n    va_start(ap, count);\n    int32_t sum = 0;\n    for (int32_t i = 0; i < count; ++i) sum += va_arg(ap, int32_t);\n    va_end(ap);\n    return sum * g_scale;\n}\n",
+        )?
+
+        let wrap_c_path = std.path.join(native_dir, "wrappers.c")
+        let manifest_path = std.path.join(pkg_dir, "ffi.txt")
+        let code = run_with_args(Args {
+            header: hdr,
+            output: .Some(std.path.join(src_dir, "bindings.blood")),
+            manifest: .Some(manifest_path.clone()),
+            verify_c: .None,
+            verify_blood: .None,
+            verify: true,
+            namespace_name: "wrap_demo",
+            service_name: "WrapApi",
+            strip_prefix: .None,
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            pkg_config: [],
+            lib: [],
+            lib_dir: [],
+            allow_prefix: [],
+            target: .None,
+            symbol_glob: ["accum_va"],
+            slice: [],
+            wrap_c: .Some(wrap_c_path.clone()),
+            wrap_prefix: "bw_",
+            variadic: ["accum_va=i32,i32"],
+            no_macros: false,
+            opaque_unsupported: false,
+            include_system: false,
+            strict: true,
+            quiet: true,
+        })
+        assert code == 0u8
+
+        let snippet = std.sys.Fs.read_text(manifest_path)?
+        assert snippet.contains("\"bw_*\"")
+        assert snippet.contains("\"native/wrappers.c\"")
+
+        let pkg_manifest = "Package {\n    name: \"wrap_demo\"\n    src: \"src\"\n    caps: []\n    ffi: Ffi {\n        symbols: [\"bw_*\", \"accum_va\"]\n        common: Link {\n            c_sources: [\"native/wrap_lib.c\", \"native/wrappers.c\"]\n            c_flags: [\"-std=gnu11\"]\n        }\n    }\n}\n"
+        std.sys.write_text(std.path.join(pkg_dir, "package.blood"), pkg_manifest)?
+        std.sys.write_text(
+            std.path.join(src_dir, "wrap_tests.blood"),
+            "namespace wrap_demo\n\ntest \"wrapped inline fn, global getter/setter, and variadic specialization run\" {\n    provide { WrapApi } {\n        assert WrapApi.g_scale() == 2\n        assert WrapApi.scale_add(3, 4) == 14\n        WrapApi.set_g_scale(3)\n        assert WrapApi.g_scale() == 3\n        assert WrapApi.scale_add(3, 4) == 21\n        assert WrapApi.accum_va_i32_i32(2, 10, 5) == 45\n    }\n}\n",
+        )?
+
+        let test_cmd = std.sys.command("blood")
+        test_cmd.cwd = pkg_dir
+        test_cmd.args = ["test"]
+        let out = try {
+            std.sys.Process.run(test_cmd)?
+        } catch {
+            std.sys.Nonzero { output } => {
+                let b = std.sys.Fs.read_text(std.path.join(src_dir, "bindings.blood"))?
+                let wc = std.sys.Fs.read_text(wrap_c_path)?
+                std.sys.Stdio.eprintln("=== BINDINGS ===\n${b}\n=== WRAPPERS ===\n${wc}\n=== ERR ===\n${output.stderr}\n${output.stdout}")
                 assert false
                 return
             }

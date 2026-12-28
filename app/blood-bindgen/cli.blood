@@ -74,6 +74,15 @@ pub struct Args {
     @cli.Command(long: "slice", value_name: "FN.PARAM", help: "Map pointer/array parameter to Blood `@ptr` slice (`Option<[T]>` or `mut [T]`)")
     pub slice: Vec<str>
 
+    @cli.Command(long: "wrap-c", value_name: "FILE", help: "Write C wrapper shims to FILE for `static inline` functions, globals, and `--variadic` specializations")
+    pub wrap_c: Option<str>
+
+    @cli.Command(long: "wrap-prefix", value_name: "PREFIX", default: "blood_wrap_", help: "Symbol prefix for generated C wrapper functions")
+    pub wrap_prefix: str = "blood_wrap_"
+
+    @cli.Command(long: "variadic", value_name: "FN=TYPES", help: "Specialize a variadic C function for `--wrap-c` (e.g. `curl_easy_setopt=long`)")
+    pub variadic: Vec<str>
+
     @cli.Command(long: "no-macros", help: "Skip extracting `#define` literal constants")
     pub no_macros: bool = false
 
@@ -148,6 +157,79 @@ priv fn format_invariant_error(err: bindgen.ir.InvariantError) -> str {
         .CyclicType { id } => "cyclic type chain at type ${id}"
         .CyclicRecord { decl_index } => "cyclic by-value record at decl ${decl_index}"
     }
+}
+
+priv fn is_blood_allowed_c_inc_dir(dir: str) -> bool {
+    if dir.len() == 0 {
+        return false
+    }
+    if dir == "/usr/include" || dir.starts_with("/usr/include/") {
+        return true
+    }
+    if dir == "/usr/local/include" || dir.starts_with("/usr/local/include/") {
+        return true
+    }
+    if dir == "/opt/homebrew/include" || dir.starts_with("/opt/homebrew/include/") {
+        return true
+    }
+    !dir.starts_with("/") && !dir.contains("..")
+}
+
+priv fn build_manifest_c_flags(
+    c_std: str,
+    include_dirs: Vec<str>,
+    isystem_dirs: Vec<str>,
+    defines: Vec<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if c_std.len() > 0 {
+        out.push("-std=${c_std}")
+    }
+    for d in include_dirs {
+        if is_blood_allowed_c_inc_dir(d) {
+            out.push("-I${d}")
+        }
+    }
+    for d in isystem_dirs {
+        if is_blood_allowed_c_inc_dir(d) {
+            out.push("-I${d}")
+        }
+    }
+    for def in defines {
+        if def.len() > 0 {
+            out.push("-D${def}")
+        }
+    }
+    out
+}
+
+priv fn resolve_manifest_c_source(
+    wrap_c_path: str,
+    manifest_path: Option<str>,
+) -> str needs { std.sys.Fs } {
+    if manifest_path is .Some(m_path) {
+        let m_dir = header_parent_dir(m_path)
+        let abs_m_opt: Option<str> = try {
+            .Some(std.path.resolve(m_dir)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let abs_w_opt: Option<str> = try {
+            .Some(std.path.resolve(wrap_c_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if abs_m_opt is .Some(abs_m) && abs_w_opt is .Some(abs_w) {
+            let rel = std.path.relative(abs_m, abs_w)
+            if rel.len() > 0 && !rel.starts_with("/") && !rel.starts_with("..") {
+                return rel
+            }
+        }
+    }
+    if !wrap_c_path.starts_with("/") && !wrap_c_path.contains("..") {
+        return wrap_c_path.clone()
+    }
+    std.path.file_name(wrap_c_path) catch { NotFound => wrap_c_path.clone() }
 }
 
 priv fn merge_str_vecs(a: Vec<str>, b: Vec<str>) -> Vec<str> {
@@ -247,6 +329,15 @@ pub fn run_with_args(args: Args) -> u8 needs {
     let include_for_c = std.path.resolve(args.header) catch {
         std.sys.IoError { .. } => args.header.clone()
     }
+    let wrap_c_sources: Vec<str> = []
+    let wrap_c_flags: Vec<str> = []
+    if args.wrap_c is .Some(wc_path) {
+        wrap_c_sources.push(resolve_manifest_c_source(wc_path, args.manifest))
+        for cf in build_manifest_c_flags(args.c_std, effective_inc, effective_isys, effective_def) {
+            wrap_c_flags.push(cf.clone())
+        }
+    }
+
     let emit_cfg = bindgen.codegen.EmitConfig {
         namespace_name: args.namespace_name.clone(),
         service_name: args.service_name.clone(),
@@ -256,11 +347,16 @@ pub fn run_with_args(args: Args) -> u8 needs {
         include_system_decls: args.include_system || args.allow_prefix.len() > 0,
         manifest_symbol_globs: args.symbol_glob.clone(),
         manifest_link: bindgen.codegen.ManifestLinkConfig {
+            c_sources: wrap_c_sources,
+            c_flags: wrap_c_flags,
             libs: merge_str_vecs(pkg_cfg.libs, args.lib),
             lib_dirs: merge_str_vecs(pkg_cfg.lib_dirs, args.lib_dir),
             ld_flags: pkg_cfg.ld_flags,
         },
         slice_params: args.slice.clone(),
+        emit_wrappers: args.wrap_c is .Some(_),
+        wrap_symbol_prefix: args.wrap_prefix.clone(),
+        variadic_specs: args.variadic.clone(),
     }
     let bundle = bindgen.codegen.generate(unit, emit_cfg)
 
@@ -278,6 +374,14 @@ pub fn run_with_args(args: Args) -> u8 needs {
                 h_dir,
                 verify_clang_args,
             )?
+            if bundle.wrap_c_source.len() > 0 {
+                run_c_syntax_check(
+                    "verify_wrappers.c",
+                    bundle.wrap_c_source,
+                    h_dir,
+                    verify_clang_args,
+                )?
+            }
             .Ok(())
         } catch {
             err => .Err(err)
@@ -317,6 +421,19 @@ pub fn run_with_args(args: Args) -> u8 needs {
 
     if args.manifest is .Some(m_path) {
         std.sys.write_text(m_path, bundle.manifest_snippet) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("blood-bindgen: failed to write `${path}`: ${kind}")
+                return 1u8
+            }
+        }
+    }
+    if args.wrap_c is .Some(wc_path) {
+        let wc_text = if bundle.wrap_c_source.len() > 0 {
+            bundle.wrap_c_source
+        } else {
+            "/* No C wrapper shims required for this header. */\n"
+        }
+        std.sys.write_text(wc_path, wc_text) catch {
             std.sys.IoError { kind, path } => {
                 std.sys.Stdio.eprintln("blood-bindgen: failed to write `${path}`: ${kind}")
                 return 1u8
