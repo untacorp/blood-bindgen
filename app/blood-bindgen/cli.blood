@@ -1,13 +1,13 @@
 /// CLI entrypoint for `blood-bindgen`.
 namespace bindgen.cli
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 /// Generate ABI-verified Blood FFI bindings from a C header.
 @derive(cli.Command)
 @cli.Command(
     name: "blood-bindgen",
-    version: "0.1.0",
+    version: "0.1.1",
     about: "Generate ABI-verified Blood FFI bindings from C headers using libclang",
 )
 pub struct Args {
@@ -109,7 +109,7 @@ pub struct Args {
 @derive(cli.Command)
 @cli.Command(
     name: "blood-bindgen check",
-    version: "0.1.0",
+    version: "0.1.1",
     about: "Audit hand-written or generated .blood FFI bindings against a C / extern \"C\" header",
 )
 pub struct CheckArgs {

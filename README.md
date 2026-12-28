@@ -31,7 +31,7 @@ blood build bindgen.cli.main -o ./blood-bindgen
 To use the pure IR or codegen packages directly as dependencies in another Blood package:
 
 ```sh
-blood pkg add github:untacorp/blood-bindgen@v0.1.0 --path pkg/codegen --name bindgen.codegen
+blood pkg add github:untacorp/blood-bindgen@v0.1.1 --path pkg/codegen --name bindgen.codegen
 ```
 
 ## Quick Start
@@ -114,23 +114,23 @@ blood-bindgen check path/to/header.h types.blood api.blood --format json
 - Supports `--format text|json`, `--pkg-config`, `-I`, `--isystem`, `-D`, `--std`, `--clang-arg`, `--target`, `--allow-prefix`, `--no-macros`, `--no-macro-probe`, `--include-system`, `--allow-missing-symbols`, `--strict` (exit `2` on warnings; `1` on errors), and `-q`.
 - Headers ending in `.hpp`, `.hh`, `.hxx`, `.cpp`, `.cc`, or `.cxx` automatically default to C++ parsing (`-x c++ -std=c++17`) and extract/audit `extern "C"` declarations while skipping C++-linkage items. (`generate <HEADER> [OPTIONS]` is also accepted as an explicit alias for the default generation mode.)
 
-## Tested System Headers (`0.1.0`)
+## Tested System Headers (`0.1.1`)
 
-Verified on Linux `x86_64` against `blood-bindgen --verify` and `blood check`:
+Verified on Linux `x86_64` against `--verify-roundtrip`, `blood check`, `blood lint`, `blood test`, `blood run`, and `blood-bindgen check --strict`:
 
 | Header | Flags Used | Generated Functions / Constants |
 |---|---|---|
-| `/usr/include/lz4.h` | default | 44 fns, 9 consts |
-| `/usr/include/zstd.h` | `--opaque-unsupported` | 68 fns, 106 consts |
-| `/usr/include/zlib.h` | `--opaque-unsupported` | 86 fns, 38 consts |
-| `/usr/include/sqlite3.h` | `--opaque-unsupported` | 287 fns, 424 consts |
-| `/usr/include/expat.h` | `--opaque-unsupported` | 68 fns, 87 consts |
-| `/usr/include/png.h` | `--opaque-unsupported` | 251 fns, 216 consts |
-| `/usr/include/x86_64-linux-gnu/curl/curl.h` | `-I... --isystem ... --allow-prefix ... --opaque-unsupported` | 81 fns, 946 consts |
-| `/usr/include/uv.h` | `--allow-prefix /usr/include/uv --opaque-unsupported` | 313 fns, 264 consts |
-| `/usr/include/archive.h` | `--allow-prefix ... --opaque-unsupported` | 282 fns, 75 consts |
-| `/usr/include/cairo/cairo.h` | `--allow-prefix /usr/include/cairo --opaque-unsupported` | 339 fns, 232 consts |
-| `/usr/include/SDL3/SDL.h` | `--allow-prefix /usr/include/SDL3 --opaque-unsupported` | 1209 fns, 2076 consts |
+| `/usr/include/lz4.h` | `--pkg-config liblz4 --slice ...` | 44 fns, 16 consts |
+| `/usr/include/zstd.h` | `--pkg-config libzstd --opaque-unsupported --slice ...` | 68 fns, 112 consts |
+| `/usr/include/zlib.h` | `--pkg-config zlib --opaque-unsupported --slice ...` | 86 fns, 39 consts |
+| `/usr/include/sqlite3.h` | `--pkg-config sqlite3 --opaque-unsupported` | 287 fns, 509 consts |
+| `/usr/include/expat.h` | `--pkg-config expat --opaque-unsupported --slice ...` | 68 fns, 89 consts |
+| `/usr/include/png.h` | `--pkg-config libpng --opaque-unsupported --slice ...` | 251 fns, 258 consts |
+| `/usr/include/x86_64-linux-gnu/curl/curl.h` | `--pkg-config libcurl --allow-prefix ... --opaque-unsupported --wrap-c ... --variadic ...` | 83 fns (incl. 2 wrappers), 1196 consts |
+| `/usr/include/uv.h` | `--pkg-config libuv --allow-prefix /usr/include/uv --opaque-unsupported` | 313 fns, 288 consts |
+| `/usr/include/cairo/cairo.h` | `--pkg-config cairo --allow-prefix /usr/include/cairo --opaque-unsupported` | 339 fns, 235 consts |
+
+(Earlier `0.1.0` smoke verification also covered `/usr/include/archive.h` (`282 fns, 75 consts`) and `/usr/include/SDL3/SDL.h` (`1209 fns, 2076 consts`) via `--verify` + `blood check`.)
 
 ## Known Limitations
 
