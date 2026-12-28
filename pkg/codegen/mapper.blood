@@ -16,6 +16,7 @@ pub struct EmitConfig {
     pub include_system_decls: bool = false
     pub manifest_symbol_globs: Vec<str> = []
     pub manifest_link: ManifestLinkConfig = ManifestLinkConfig {}
+    pub slice_params: Vec<str> = []
 }
 
 pub struct ResolvedRecordField {
@@ -88,7 +89,7 @@ pub struct GeneratedBundle {
 pub struct EmittedParam {
     pub blood_name: str
     pub blood_ty: str
-    pub pass_by_move: bool
+    pub passing: ParamPassing
 }
 
 pub struct EmittedFunction {
@@ -403,11 +404,55 @@ priv fn plan_records_phase(
     records
 }
 
+priv struct SliceRule {
+    raw: str
+    fn_glob: str
+    param_glob: str
+    attempted: bool
+}
+
+priv fn parse_slice_rules(
+    patterns: Vec<str>,
+    mut diagnostics: Vec<bindgen.ir.Diagnostic>,
+) -> Vec<SliceRule> {
+    let rules: Vec<SliceRule> = []
+    for raw in patterns {
+        let dot_opt: Option<u64> = try {
+            .Some(raw.find(".")?)
+        } catch {
+            NotFound => .None
+        }
+        let .Some(dot_idx) = dot_opt else {
+            diagnostics.push(bindgen.ir.Diagnostic {
+                severity: .Warning,
+                symbol: raw.clone(),
+                reason: .UnresolvedType,
+                message: "invalid `--slice` pattern `${raw}`: expected `<function_glob>.<param_glob>`",
+            })
+            continue
+        }
+        let fn_glob = raw[0..dot_idx].clone()
+        let param_glob = raw[dot_idx + 1..raw.len()].clone()
+        if fn_glob.len() == 0 || param_glob.len() == 0 || param_glob.contains(".") {
+            diagnostics.push(bindgen.ir.Diagnostic {
+                severity: .Warning,
+                symbol: raw.clone(),
+                reason: .UnresolvedType,
+                message: "invalid `--slice` pattern `${raw}`: expected `<function_glob>.<param_glob>`",
+            })
+            continue
+        }
+        rules.push(SliceRule { raw: raw.clone(), fn_glob, param_glob, attempted: false })
+    }
+    rules
+}
+
 priv fn plan_function_item(
     unit: bindgen.ir.TranslationUnit,
     id: bindgen.ir.DeclId,
     d: view bindgen.ir.Decl,
     f: view bindgen.ir.FunctionDecl,
+    mut slice_rules: Vec<SliceRule>,
     mut mctx: MapperCtx,
     mut functions: Vec<EmittedFunction>,
     mut emitted_symbols: Vec<str>,
@@ -438,16 +483,32 @@ priv fn plan_function_item(
 
     for i in 0..f.params.len() {
         let p = f.params[i]
-        match map_type(unit, p.ty, .FnParam, mut mctx, 0) {
+        let raw_p_name = p.name ?? "arg_${i}"
+        let p_name = claim_unique_name(
+            sanitize_ident(raw_p_name, "arg_${i}"),
+            mut used_param_names,
+        )
+        let want_slice = false
+        for ri in 0..slice_rules.len() {
+            let rule = slice_rules[ri]
+            let fn_hit = glob_match(rule.fn_glob, f.c_symbol) || glob_match(rule.fn_glob, fn_blood_name)
+            let param_hit = glob_match(rule.param_glob, raw_p_name) || glob_match(rule.param_glob, p_name)
+            if fn_hit && param_hit {
+                want_slice = true
+                slice_rules[ri].attempted = true
+            }
+        }
+        let mapped = if want_slice {
+            map_slice_param(unit, p.ty, mut mctx)
+        } else {
+            map_type(unit, p.ty, .FnParam, mut mctx, 0)
+        }
+        match mapped {
             .Ok(pm) => {
-                let p_name = claim_unique_name(
-                    sanitize_ident(p.name ?? "arg_${i}", "arg_${i}"),
-                    mut used_param_names,
-                )
                 mapped_params.push(EmittedParam {
                     blood_name: p_name,
                     blood_ty: pm.blood_ty,
-                    pass_by_move: pm.pass_by_move,
+                    passing: pm.passing,
                 })
             }
             .Unsupported { reason, detail } => {
@@ -586,6 +647,7 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
     let functions: Vec<EmittedFunction> = []
     let constants: Vec<EmittedConstant> = []
     let emitted_symbols: Vec<str> = []
+    let slice_rules = parse_slice_rules(config.slice_params, mut diagnostics)
 
     for id in unit.top_decls {
         let .Some(d) = unit.get_decl_view(id) else { continue }
@@ -623,9 +685,20 @@ pub fn plan_unit(unit: bindgen.ir.TranslationUnit, config: EmitConfig) -> Planne
                 }
             }
             .Function(f) => plan_function_item(
-                unit, id, d, f, mut mctx, mut functions, mut emitted_symbols, mut diagnostics,
+                unit, id, d, f, mut slice_rules, mut mctx, mut functions, mut emitted_symbols, mut diagnostics,
             )
             .Constant(val) => plan_constant_item(id, d, val, mctx, mut constants)
+        }
+    }
+
+    for rule in slice_rules {
+        if !rule.attempted {
+            diagnostics.push(bindgen.ir.Diagnostic {
+                severity: .Warning,
+                symbol: rule.raw.clone(),
+                reason: .UnresolvedType,
+                message: "`--slice` pattern did not match any C function parameter",
+            })
         }
     }
 

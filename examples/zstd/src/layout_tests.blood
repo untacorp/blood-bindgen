@@ -1,0 +1,31 @@
+/// Auto-generated Blood ABI layout verification tests.
+namespace zstd_demo
+
+test "generated ABI layouts match C" {
+    assert std.mem.size_of<ZSTD_ErrorCode>() == 4
+    assert std.mem.align_of<ZSTD_ErrorCode>() == 4
+    assert std.mem.size_of<ZSTD_strategy>() == 4
+    assert std.mem.align_of<ZSTD_strategy>() == 4
+    assert std.mem.size_of<ZSTD_cParameter>() == 4
+    assert std.mem.align_of<ZSTD_cParameter>() == 4
+    assert std.mem.size_of<ZSTD_ResetDirective>() == 4
+    assert std.mem.align_of<ZSTD_ResetDirective>() == 4
+    assert std.mem.size_of<ZSTD_dParameter>() == 4
+    assert std.mem.align_of<ZSTD_dParameter>() == 4
+    assert std.mem.size_of<ZSTD_EndDirective>() == 4
+    assert std.mem.align_of<ZSTD_EndDirective>() == 4
+    assert std.mem.size_of<ZSTD_CCtx_s>() == 8
+    assert std.mem.align_of<ZSTD_CCtx_s>() == 8
+    assert std.mem.size_of<ZSTD_DCtx_s>() == 8
+    assert std.mem.align_of<ZSTD_DCtx_s>() == 8
+    assert std.mem.size_of<ZSTD_bounds>() == 16
+    assert std.mem.align_of<ZSTD_bounds>() == 8
+    assert std.mem.size_of<ZSTD_inBuffer_s>() == 24
+    assert std.mem.align_of<ZSTD_inBuffer_s>() == 8
+    assert std.mem.size_of<ZSTD_outBuffer_s>() == 24
+    assert std.mem.align_of<ZSTD_outBuffer_s>() == 8
+    assert std.mem.size_of<ZSTD_CDict_s>() == 8
+    assert std.mem.align_of<ZSTD_CDict_s>() == 8
+    assert std.mem.size_of<ZSTD_DDict_s>() == 8
+    assert std.mem.align_of<ZSTD_DDict_s>() == 8
+}

@@ -115,10 +115,11 @@ pub fn render_blood_source(plan: PlannedUnit) -> str {
                     out.push_str(", ")
                 }
                 let p = f.params[i]
-                if p.pass_by_move {
-                    out.push_str("move ${p.blood_name}: ${p.blood_ty}")
-                } else {
-                    out.push_str("${p.blood_name}: ${p.blood_ty}")
+                match p.passing {
+                    .Borrow => out.push_str("${p.blood_name}: ${p.blood_ty}")
+                    .Move => out.push_str("move ${p.blood_name}: ${p.blood_ty}")
+                    .PtrBorrow => out.push_str("@ptr ${p.blood_name}: ${p.blood_ty}")
+                    .PtrMut => out.push_str("@ptr mut ${p.blood_name}: ${p.blood_ty}")
                 }
             }
             out.push_str(")")

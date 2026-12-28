@@ -16,10 +16,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Clang and libclang 22
+      - name: Install Clang, libclang 22, and example C dev headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl lsb-release software-properties-common gnupg clang
+          sudo apt-get install -y curl lsb-release software-properties-common gnupg clang libzstd-dev
           curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
           sudo /tmp/llvm.sh 22
@@ -40,10 +40,7 @@ jobs:
           blood build bindgen.cli.main -o ./blood-bindgen
           ./blood-bindgen --version
 
-      - name: Verify standalone c_vec example
+      - name: Verify standalone c_vec and zstd examples
         run: |
-          cd examples/c_vec
-          blood check
-          blood lint
-          blood test
-          blood run
+          (cd examples/c_vec && blood check && blood lint && blood test && blood run)
+          (cd examples/zstd && blood check && blood lint && blood test && blood run)

@@ -17,13 +17,21 @@ priv struct MapCacheKey {
     slot: TypeSlot
 }
 
+@derive(Copy, Eq, Hash, Show)
+pub enum ParamPassing {
+    Borrow
+    Move
+    PtrBorrow
+    PtrMut
+}
+
 priv struct MappedType {
     blood_ty: str
-    pass_by_move: bool
+    passing: ParamPassing
 }
 
 priv fn dup_mapped_type(m: MappedType) -> MappedType {
-    MappedType { blood_ty: m.blood_ty.clone(), pass_by_move: m.pass_by_move }
+    MappedType { blood_ty: m.blood_ty.clone(), passing: m.passing }
 }
 
 priv enum MapTypeResult {
@@ -96,15 +104,15 @@ priv fn scalar_to_blood(kind: bindgen.ir.ScalarKind, slot: TypeSlot) -> MapTypeR
             reason: .UnresolvedType,
             detail: "`void` cannot be used as a value type",
         }
-        .Bool => .Ok(MappedType { blood_ty: "bool", pass_by_move: false })
-        .CharS | .I8 => .Ok(MappedType { blood_ty: "i8", pass_by_move: false })
-        .CharU | .U8 => .Ok(MappedType { blood_ty: "u8", pass_by_move: false })
-        .I16 => .Ok(MappedType { blood_ty: "i16", pass_by_move: false })
-        .U16 => .Ok(MappedType { blood_ty: "u16", pass_by_move: false })
-        .I32 | .CInt => .Ok(MappedType { blood_ty: "i32", pass_by_move: false })
-        .U32 | .CUInt => .Ok(MappedType { blood_ty: "u32", pass_by_move: false })
-        .I64 | .CLongLong => .Ok(MappedType { blood_ty: "i64", pass_by_move: false })
-        .U64 | .CULongLong => .Ok(MappedType { blood_ty: "u64", pass_by_move: false })
+        .Bool => .Ok(MappedType { blood_ty: "bool", passing: .Borrow })
+        .CharS | .I8 => .Ok(MappedType { blood_ty: "i8", passing: .Borrow })
+        .CharU | .U8 => .Ok(MappedType { blood_ty: "u8", passing: .Borrow })
+        .I16 => .Ok(MappedType { blood_ty: "i16", passing: .Borrow })
+        .U16 => .Ok(MappedType { blood_ty: "u16", passing: .Borrow })
+        .I32 | .CInt => .Ok(MappedType { blood_ty: "i32", passing: .Borrow })
+        .U32 | .CUInt => .Ok(MappedType { blood_ty: "u32", passing: .Borrow })
+        .I64 | .CLongLong => .Ok(MappedType { blood_ty: "i64", passing: .Borrow })
+        .U64 | .CULongLong => .Ok(MappedType { blood_ty: "u64", passing: .Borrow })
         .CLong => {
             if slot is .CallbackParam | .CallbackReturn {
                 return .Unsupported {
@@ -112,7 +120,7 @@ priv fn scalar_to_blood(kind: bindgen.ir.ScalarKind, slot: TypeSlot) -> MapTypeR
                     detail: "`std.ffi.CLong` cannot cross on C callback parameters",
                 }
             }
-            .Ok(MappedType { blood_ty: "std.ffi.CLong", pass_by_move: false })
+            .Ok(MappedType { blood_ty: "std.ffi.CLong", passing: .Borrow })
         }
         .CULong => {
             if slot is .CallbackParam | .CallbackReturn {
@@ -121,7 +129,7 @@ priv fn scalar_to_blood(kind: bindgen.ir.ScalarKind, slot: TypeSlot) -> MapTypeR
                     detail: "`std.ffi.CULong` cannot cross on C callback parameters",
                 }
             }
-            .Ok(MappedType { blood_ty: "std.ffi.CULong", pass_by_move: false })
+            .Ok(MappedType { blood_ty: "std.ffi.CULong", passing: .Borrow })
         }
         .SizeT => {
             if slot is .CallbackParam | .CallbackReturn {
@@ -130,7 +138,7 @@ priv fn scalar_to_blood(kind: bindgen.ir.ScalarKind, slot: TypeSlot) -> MapTypeR
                     detail: "`std.ffi.CSize` cannot cross on C callback parameters",
                 }
             }
-            .Ok(MappedType { blood_ty: "std.ffi.CSize", pass_by_move: false })
+            .Ok(MappedType { blood_ty: "std.ffi.CSize", passing: .Borrow })
         }
         .SSizeT => {
             if slot is .CallbackParam | .CallbackReturn {
@@ -139,10 +147,10 @@ priv fn scalar_to_blood(kind: bindgen.ir.ScalarKind, slot: TypeSlot) -> MapTypeR
                     detail: "`std.ffi.CSsize` cannot cross on C callback parameters",
                 }
             }
-            .Ok(MappedType { blood_ty: "std.ffi.CSsize", pass_by_move: false })
+            .Ok(MappedType { blood_ty: "std.ffi.CSsize", passing: .Borrow })
         }
-        .F32 => .Ok(MappedType { blood_ty: "f32", pass_by_move: false })
-        .F64 => .Ok(MappedType { blood_ty: "f64", pass_by_move: false })
+        .F32 => .Ok(MappedType { blood_ty: "f32", passing: .Borrow })
+        .F64 => .Ok(MappedType { blood_ty: "f64", passing: .Borrow })
         .LongDouble => .Unsupported {
             reason: .LongDouble,
             detail: "C `long double` has no portable Blood float representation",
@@ -198,7 +206,7 @@ priv fn map_type(
                         }
                     }
                     if mctx.decl_names.get_cloned(decl.index()) is .Some(name) {
-                        let out = MapTypeResult.Ok(MappedType { blood_ty: name, pass_by_move: false })
+                        let out = MapTypeResult.Ok(MappedType { blood_ty: name, passing: .Borrow })
                         if depth == 0 {
                             mctx.type_cache.insert(ckey, dup_map_result(out))
                         }
@@ -236,21 +244,21 @@ priv fn map_type(
                             detail: "record `${name}` contains target-sized C integer unsupported on callback",
                         }
                     } else {
-                        let by_move = slot is .FnParam | .CallbackParam
-                        .Ok(MappedType { blood_ty: name, pass_by_move: by_move })
+                        let passing = if slot is .FnParam | .CallbackParam { ParamPassing.Move } else { ParamPassing.Borrow }
+                        .Ok(MappedType { blood_ty: name, passing })
                     }
                 } else {
-                    let by_move = slot is .FnParam | .CallbackParam
-                    .Ok(MappedType { blood_ty: name, pass_by_move: by_move })
+                    let passing = if slot is .FnParam | .CallbackParam { ParamPassing.Move } else { ParamPassing.Borrow }
+                    .Ok(MappedType { blood_ty: name, passing })
                 }
             }
         }
         .EnumRef { decl } => {
             if mctx.emitted_enums.contains(decl.index()) {
                 let name = mctx.decl_names.get_cloned(decl.index()) ?? "AnonEnum_${decl.index()}"
-                .Ok(MappedType { blood_ty: name, pass_by_move: false })
+                .Ok(MappedType { blood_ty: name, passing: .Borrow })
             } else {
-                .Ok(MappedType { blood_ty: enum_fallback_repr(unit, decl), pass_by_move: false })
+                .Ok(MappedType { blood_ty: enum_fallback_repr(unit, decl), passing: .Borrow })
             }
         }
         .Array { elem, len, elem_qual } => {
@@ -270,7 +278,7 @@ priv fn map_type(
                 match map_type(unit, elem, .StructField, mut mctx, depth + 1) {
                     .Ok(inner) => .Ok(MappedType {
                         blood_ty: "[${inner.blood_ty}; ${len}]",
-                        pass_by_move: false,
+                        passing: .Borrow,
                     })
                     .Unsupported { reason, detail } => .Unsupported { reason, detail }
                 }
@@ -307,7 +315,80 @@ priv fn map_type(
 
 priv fn wrap_ptr_for_slot(raw_ptr: str, in_struct_or_typedef: bool) -> MapTypeResult {
     let ty = if in_struct_or_typedef { raw_ptr.clone() } else { "Option<${raw_ptr}>" }
-    .Ok(MappedType { blood_ty: ty, pass_by_move: false })
+    .Ok(MappedType { blood_ty: ty, passing: .Borrow })
+}
+
+/// Maps an explicitly `--slice`-opted C pointer/array parameter to `@ptr Option<[T]>` (for
+/// `const` pointees) or `@ptr mut [T]` (for mutable pointees).
+priv fn map_slice_param(
+    unit: bindgen.ir.TranslationUnit,
+    ty_id: bindgen.ir.TypeId,
+    mut mctx: MapperCtx,
+) -> MapTypeResult {
+    let base_id = unwrap_typedef_id(unit, ty_id, 0)
+    let .Some(node) = unit.get_type_view(base_id) else {
+        return .Unsupported {
+            reason: .UnresolvedType,
+            detail: "missing TypeId ${ty_id.index()} for `--slice` parameter",
+        }
+    }
+    match node.kind {
+        .Pointer { pointee, pointee_qual } => map_slice_pointee(unit, pointee, pointee_qual, mut mctx)
+        .IncompleteArray { elem, elem_qual } => map_slice_pointee(unit, elem, elem_qual, mut mctx)
+        .Array { elem, elem_qual, .. } => map_slice_pointee(unit, elem, elem_qual, mut mctx)
+        .Scalar { .. } | .TypedefRef { .. } | .RecordRef { .. }
+        | .EnumRef { .. } | .FunctionProto { .. } | .Unsupported { .. } => .Unsupported {
+            reason: .UnresolvedType,
+            detail: "`--slice` requires a C pointer or array parameter (`${node.c_spelling}`)",
+        }
+    }
+}
+
+priv fn map_slice_pointee(
+    unit: bindgen.ir.TranslationUnit,
+    elem_id: bindgen.ir.TypeId,
+    qual: bindgen.ir.Qualifiers,
+    mut mctx: MapperCtx,
+) -> MapTypeResult {
+    let elem_base_id = unwrap_typedef_id(unit, elem_id, 0)
+    let .Some(elem_node) = unit.get_type_view(elem_base_id) else {
+        return .Unsupported {
+            reason: .UnresolvedType,
+            detail: "missing slice element TypeId ${elem_id.index()}",
+        }
+    }
+
+    let elem_ty = match elem_node.kind {
+        .FunctionProto { .. } => {
+            return .Unsupported {
+                reason: .UnresolvedType,
+                detail: "cannot map function pointer parameter as a `@ptr` slice",
+            }
+        }
+        .Scalar { kind } => {
+            if kind is .Void | .CharS | .CharU {
+                "u8"
+            } else {
+                match scalar_to_blood(kind, .StructField) {
+                    .Ok(inner) => inner.blood_ty
+                    .Unsupported { reason, detail } => return .Unsupported { reason, detail }
+                }
+            }
+        }
+        .Pointer { .. } | .Array { .. } | .IncompleteArray { .. }
+        | .TypedefRef { .. } | .RecordRef { .. } | .EnumRef { .. } | .Unsupported { .. } => {
+            match map_type(unit, elem_id, .StructField, mut mctx, 0) {
+                .Ok(inner) => inner.blood_ty
+                .Unsupported { reason, detail } => return .Unsupported { reason, detail }
+            }
+        }
+    }
+
+    if qual.is_const {
+        .Ok(MappedType { blood_ty: "Option<[${elem_ty}]>", passing: .PtrBorrow })
+    } else {
+        .Ok(MappedType { blood_ty: "[${elem_ty}]", passing: .PtrMut })
+    }
 }
 
 priv fn map_pointer_type(
@@ -335,7 +416,7 @@ priv fn map_pointer_type(
                 return wrap_ptr_for_slot(raw_ptr, in_struct_or_typedef)
             }
             if is_c_char_scalar(kind) && qual.is_const && (slot is .FnParam) {
-                return .Ok(MappedType { blood_ty: "Option<std.ffi.CStr>", pass_by_move: false })
+                return .Ok(MappedType { blood_ty: "Option<std.ffi.CStr>", passing: .Borrow })
             }
             match scalar_to_blood(kind, slot) {
                 .Ok(inner) => {
@@ -404,7 +485,7 @@ priv fn map_pointer_type(
             for p_id in proto.params {
                 match map_type(unit, p_id, .CallbackParam, mut mctx, depth + 1) {
                     .Ok(pm) => {
-                        if pm.pass_by_move {
+                        if pm.passing is .Move {
                             cb_params.push("move ${pm.blood_ty}")
                         } else {
                             cb_params.push(pm.blood_ty)
@@ -423,7 +504,7 @@ priv fn map_pointer_type(
                 }
             }
             let ty = if slot is .FnParam { fn_sig } else { "std.ffi.CFn<${fn_sig}>" }
-            .Ok(MappedType { blood_ty: ty, pass_by_move: false })
+            .Ok(MappedType { blood_ty: ty, passing: .Borrow })
         }
         .Array { elem, .. } => {
             map_pointer_type(unit, elem, qual, slot, mut mctx, depth + 1)

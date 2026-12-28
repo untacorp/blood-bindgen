@@ -12,9 +12,10 @@ Thank you for your interest in improving `blood-bindgen`!
    blood test
    blood build bindgen.cli.main -o ./blood-bindgen
    ```
-3. Also verify the standalone example still checks, tests, and executes cleanly:
+3. Also verify the included examples still check, test, and execute cleanly (`examples/zstd` requires `libzstd-dev`):
    ```sh
    (cd examples/c_vec && blood check && blood lint && blood test && blood run)
+   (cd examples/zstd && blood check && blood lint && blood test && blood run)
    ```
 
 ## Engineering Guidelines

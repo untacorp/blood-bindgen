@@ -89,3 +89,51 @@ pub fn strip_prefix_ident(raw: str, prefix: Option<str>) -> str {
     }
     sanitize_ident(raw, raw)
 }
+
+/// Returns `true` when `text` matches a shell-style glob `pattern` (`*` and `?`).
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pat: Vec<std.text.Char> = Vec.with_capacity(pattern.len())
+    for c in pattern.chars() {
+        pat.push(c)
+    }
+    let txt: Vec<std.text.Char> = Vec.with_capacity(text.len())
+    for c in text.chars() {
+        txt.push(c)
+    }
+    let pn = pat.len()
+    let tn = txt.len()
+
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    loop {
+        if ti >= tn {
+            break
+        }
+        if pi < pn && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < pn && pat[pi] == '*' {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+
+    loop {
+        if pi < pn && pat[pi] == '*' {
+            pi += 1
+        } else {
+            break
+        }
+    }
+    pi == pn
+}
