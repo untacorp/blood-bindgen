@@ -131,6 +131,7 @@ pub extern service Libclang {
     fn get_cursor_spelling(move c: CxCursor) -> CxString = "clang_getCursorSpelling"
     fn get_cursor_usr(move c: CxCursor) -> CxString = "clang_getCursorUSR"
     fn get_cursor_linkage(move c: CxCursor) -> i32 = "clang_getCursorLinkage"
+    fn linkage_is_c(tu: CxTranslationUnit, move c: CxCursor) -> i32 = "blood_clang_linkage_is_c"
     fn get_cursor_brief_comment(move c: CxCursor) -> CxString = "clang_Cursor_getBriefCommentText"
 
     fn get_cursor_location(move c: CxCursor) -> CxSourceLocation = "clang_getCursorLocation"

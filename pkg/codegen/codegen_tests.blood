@@ -1151,3 +1151,326 @@ test "codegen deduplicates self-shadowing enum macros and emits constant + round
     assert rt.blood_source.contains("fn get_f64(")
     assert rt.blood_source.contains("fn get_str(")
 }
+
+test "parse_blood_ffi_file and audit_blood_files pass valid multi-file bindings and flag ABI traps" {
+    let unit = bindgen.ir.TranslationUnit.new("check_suite.h")
+    let origin = sample_origin(mut unit)
+
+    let void_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .Void },
+        layout: .None,
+        c_spelling: "void",
+    })
+    let u8_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .U8 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 1, align: 1 }),
+        c_spelling: "uint8_t",
+    })
+    let i32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .I32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "int32_t",
+    })
+    let u32_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .U32 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "uint32_t",
+    })
+    let size_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .SizeT },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "size_t",
+    })
+    let f64_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .F64 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "double",
+    })
+    let char_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .CharS },
+        layout: .Some(bindgen.ir.AbiLayout { size: 1, align: 1 }),
+        c_spelling: "char",
+    })
+    let cstr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: char_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const char *",
+    })
+    let mut_u8_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: u8_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: false } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "uint8_t *",
+    })
+    let const_i32_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: i32_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "const int32_t *",
+    })
+    let cb_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .FunctionProto {
+            proto: bindgen.ir.FunctionProto {
+                ret: i32_ty,
+                params: [i32_ty],
+                is_variadic: false,
+                conv: .C,
+            },
+        },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "int32_t (*)(int32_t)",
+    })
+    let cb_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: cb_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "int32_t (*)(int32_t)",
+    })
+
+    let enum_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("ChkStatus"),
+        usr: "c:@E@ChkStatus",
+        origin,
+        doc: .None,
+        kind: .Enum(bindgen.ir.EnumDecl {
+            is_definition: true,
+            underlying_ty: .Some(i32_ty),
+            layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+            constants: [
+                bindgen.ir.EnumConstant { name: "CHK_OK", signed_val: 0, unsigned_val: 0, is_unsigned: false },
+                bindgen.ir.EnumConstant { name: "CHK_ERR", signed_val: -1, unsigned_val: 0, is_unsigned: false },
+            ],
+        }),
+    }, true)
+    let enum_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .EnumRef { decl: enum_id },
+        layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+        c_spelling: "enum ChkStatus",
+    })
+
+    let box_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("ChkBox"),
+        usr: "c:@S@ChkBox",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("tag"), ty: i32_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+                bindgen.ir.RecordField { name: .Some("label"), ty: cstr_ty, offset_bits: 64, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, true)
+    let box_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .RecordRef { decl: box_id },
+        layout: .Some(bindgen.ir.AbiLayout { size: 16, align: 8 }),
+        c_spelling: "struct ChkBox",
+    })
+
+    let u64_ty = u64_ty_val(mut unit)
+    let union_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("ChkBits"),
+        usr: "c:@U@ChkBits",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Union,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("as_u32"), ty: u32_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+                bindgen.ir.RecordField { name: .Some("as_size"), ty: u64_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, true)
+    let _ = union_id
+
+    let kind_union_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("ChkKindUnion"),
+        usr: "c:@U@ChkKindUnion",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Union,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 4, align: 4 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("raw_u"), ty: u32_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, true)
+    let _ = kind_union_id
+
+    let opaque_id = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("ChkState"),
+        usr: "c:@S@ChkState",
+        origin,
+        doc: .None,
+        kind: .Record(bindgen.ir.RecordDecl {
+            kind: .Struct,
+            is_definition: true,
+            is_packed: false,
+            layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+            fields: [
+                bindgen.ir.RecordField { name: .Some("unused"), ty: u64_ty, offset_bits: 0, bitfield_width: .None, is_anonymous: false },
+            ],
+        }),
+    }, true)
+    let _ = opaque_id
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("CHK_LIMIT"),
+        usr: "c:chk.h@macro@CHK_LIMIT",
+        origin,
+        doc: .None,
+        kind: .Constant(.Unsigned(64)),
+    }, true)
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("CHK_RATIO"),
+        usr: "c:chk.h@macro@CHK_RATIO",
+        origin,
+        doc: .None,
+        kind: .Constant(.Float("1.5")),
+    }, true)
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("CHK_TAG"),
+        usr: "c:chk.h@macro@CHK_TAG",
+        origin,
+        doc: .None,
+        kind: .Constant(.Str("v1")),
+    }, true)
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("chk_process"),
+        usr: "c:@F@chk_process",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "chk_process",
+            ret_ty: enum_ty,
+            params: [
+                bindgen.ir.ParamDecl { name: .Some("b"), ty: box_ty },
+                bindgen.ir.ParamDecl { name: .Some("buf"), ty: mut_u8_ptr_ty },
+                bindgen.ir.ParamDecl { name: .Some("nums"), ty: const_i32_ptr_ty },
+                bindgen.ir.ParamDecl { name: .Some("cb"), ty: cb_ptr_ty },
+                bindgen.ir.ParamDecl { name: .Some("scale"), ty: f64_ty },
+            ],
+            is_variadic: false,
+            conv: .C,
+            linkage: .Extern,
+        }),
+    }, true)
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("chk_inline_helper"),
+        usr: "c:@F@chk_inline_helper",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "chk_inline_helper",
+            ret_ty: i32_ty,
+            params: [],
+            is_variadic: false,
+            conv: .C,
+            linkage: .StaticInline,
+        }),
+    }, true)
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("chk_vararg"),
+        usr: "c:@F@chk_vararg",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "chk_vararg",
+            ret_ty: void_ty,
+            params: [bindgen.ir.ParamDecl { name: .Some("n"), ty: i32_ty }],
+            is_variadic: true,
+            conv: .C,
+            linkage: .Extern,
+        }),
+    }, true)
+
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("chk_global_flag"),
+        usr: "c:@chk_global_flag",
+        origin,
+        doc: .None,
+        kind: .GlobalVar(bindgen.ir.GlobalVarDecl {
+            c_symbol: "chk_global_flag",
+            ty: i32_ty,
+            is_const: false,
+        }),
+    }, true)
+
+    // File 1: types across a separate file; File 2: service + constants.
+    let types_src = "namespace demo\n@repr(transparent) @derive(Copy, Eq, Show)\npub struct ChkStatus { pub raw: i32 }\npub const CHK_OK: ChkStatus = ChkStatus { raw: 0 }\npub const CHK_ERR: ChkStatus = ChkStatus { raw: -1 }\n@repr(C) @derive(Copy)\npub struct ChkBox {\n    pub tag: i32\n    pub label: std.ffi.Ptr<i8>\n}\n@repr(C, union) @derive(Copy)\npub struct ChkBits {\n    pub as_u32: u32\n    pub as_size: u64\n}\n@repr(C) @align(8)\npub struct ChkState {\n    priv opaque: [u8; 8]\n}\npub type AliasPtr = std.ffi.MutPtr<u8>\n"
+    let api_src = "namespace demo\npub const CHK_LIMIT: u64 = 64\npub const CHK_RATIO: f64 = 1.5\npub const CHK_TAG: str = \"v1\"\npub extern service ChkApi {\n    fn process(move b: ChkBox, @ptr mut buf: [u8], @ptr nums: [i32], cb: Option<std.ffi.CFn<fn(i32) -> i32>>, scale: f64) -> ChkStatus = \"chk_process\"\n}\n"
+
+    let pf_types = parse_blood_ffi_file("types.blood", types_src)
+    let pf_api = parse_blood_ffi_file("api.blood", api_src)
+    assert pf_types.parse_warnings.len() == 0
+    assert pf_api.parse_warnings.len() == 0
+
+    let ok_report = audit_blood_files(unit, [pf_types, pf_api], AuditConfig {})
+    assert ok_report.error_count == 0
+    assert ok_report.warning_count == 0
+    assert ok_report.structs_checked >= 4
+    assert ok_report.functions_checked == 1
+    assert ok_report.constants_checked >= 5
+    let ok_json = render_audit_json("check_suite.h", ok_report)
+    assert ok_json.contains("\"ok\":true")
+    let ok_txt = render_audit_text("check_suite.h", ok_report)
+    assert ok_txt.contains("blood-bindgen check (ok)")
+
+    // Also include a C function with a size_t callback parameter so callback target-int rule is tested.
+    let cb_size_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .FunctionProto {
+            proto: bindgen.ir.FunctionProto {
+                ret: i32_ty,
+                params: [size_ty],
+                is_variadic: false,
+                conv: .C,
+            },
+        },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "int32_t (*)(size_t)",
+    })
+    let cb_size_ptr_ty = unit.add_type(bindgen.ir.TypeNode {
+        kind: .Pointer { pointee: cb_size_ty, pointee_qual: bindgen.ir.Qualifiers { is_const: true } },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "int32_t (*)(size_t)",
+    })
+    let _ = unit.upsert_decl(bindgen.ir.Decl {
+        name: .Some("chk_cb_size"),
+        usr: "c:@F@chk_cb_size",
+        origin,
+        doc: .None,
+        kind: .Function(bindgen.ir.FunctionDecl {
+            c_symbol: "chk_cb_size",
+            ret_ty: void_ty,
+            params: [bindgen.ir.ParamDecl { name: .Some("cb"), ty: cb_size_ptr_ty }],
+            is_variadic: false,
+            conv: .C,
+            linkage: .Extern,
+        }),
+    }, true)
+
+    // Now audit broken hand-written FFI declarations catching multiple subtle traps:
+    let bad_src = "namespace demo\npub const CHK_LIMIT: u64 = 99\n@repr(transparent) pub struct ChkStatus { pub raw: i32 }\npub const CHK_ERR: ChkStatus = ChkStatus { raw: 5 }\n@repr(C)\npub struct ChkBox {\n    pub label: Option<std.ffi.Ptr<i8>>\n    pub tag: i32\n}\n@repr(C, union)\npub struct ChkBits {\n    pub as_u32: u32\n    pub as_size: std.ffi.CSize\n}\n@repr(C)\npub struct ChkKindUnion {\n    pub raw_u: u32\n}\npub extern service BadApi {\n    fn p(b: ChkBox, buf: [u8], @ptr mut nums: [i32], cb: Option<std.ffi.CFn<fn(i32) -> i32>>, scale: i32) -> ChkStatus = \"chk_process\"\n    fn cbs(cb: Option<std.ffi.CFn<fn(std.ffi.CSize) -> i32>>) = \"chk_cb_size\"\n    fn inl() -> i32 = \"chk_inline_helper\"\n    fn va(n: i32) = \"chk_vararg\"\n    fn g() -> i32 = \"chk_global_flag\"\n    fn missing() -> i32 = \"no_such_sym\"\n}\n"
+    let pf_bad = parse_blood_ffi_file("bad.blood", bad_src)
+    let bad_report = audit_blood_files(unit, [pf_bad], AuditConfig {})
+    assert bad_report.error_count >= 12
+    let bad_json = render_audit_json("check_suite.h", bad_report)
+    assert bad_json.contains("\"ok\":false")
+}
+
+priv fn u64_ty_val(mut unit: bindgen.ir.TranslationUnit) -> bindgen.ir.TypeId {
+    unit.add_type(bindgen.ir.TypeNode {
+        kind: .Scalar { kind: .U64 },
+        layout: .Some(bindgen.ir.AbiLayout { size: 8, align: 8 }),
+        c_spelling: "uint64_t",
+    })
+}

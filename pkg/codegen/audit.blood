@@ -1,0 +1,1389 @@
+/// Pure C-to-Blood FFI ABI auditor (`caps: []`): verifies hand-written `.blood` declarations
+/// against a parsed `bindgen.ir.TranslationUnit`.
+namespace bindgen.codegen
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AuditSeverity {
+    Error
+    Warning
+}
+
+pub struct AuditFinding {
+    pub severity: AuditSeverity
+    pub file: str
+    pub line: u64
+    pub symbol: str
+    pub category: str
+    pub message: str
+}
+
+@derive(Copy)
+pub struct AuditConfig {
+    pub allow_missing_external_symbols: bool = false
+}
+
+pub struct AuditReport {
+    pub files_checked: u64
+    pub structs_checked: u64
+    pub functions_checked: u64
+    pub constants_checked: u64
+    pub error_count: u64
+    pub warning_count: u64
+    pub findings: Vec<AuditFinding>
+}
+
+@derive(Copy)
+priv struct BloodStructRef {
+    file_idx: u64
+    struct_idx: u64
+}
+
+@derive(Copy)
+priv struct BloodAliasRef {
+    file_idx: u64
+    alias_idx: u64
+}
+
+priv struct CHeaderIndex {
+    fns_by_sym: Map<str, bindgen.ir.DeclId>
+    globals_by_sym: Map<str, bindgen.ir.DeclId>
+    records_by_name: Map<str, bindgen.ir.DeclId>
+    record_names_by_id: Map<u64, str>
+    enums_by_name: Map<str, bindgen.ir.DeclId>
+    enum_names_by_id: Map<u64, str>
+    enum_consts_by_name: Map<str, (bindgen.ir.DeclId, u64)>
+    constants_by_name: Map<str, bindgen.ir.DeclId>
+}
+
+priv struct AuditCtx {
+    c_idx: CHeaderIndex
+    blood_structs: Map<str, BloodStructRef>
+    blood_aliases: Map<str, BloodAliasRef>
+    findings: Vec<AuditFinding>
+    structs_checked: u64
+    functions_checked: u64
+    constants_checked: u64
+}
+
+priv fn push_finding(
+    mut ctx: AuditCtx,
+    sev: AuditSeverity,
+    file: str,
+    line: u64,
+    symbol: str,
+    category: str,
+    message: str,
+) {
+    ctx.findings.push(AuditFinding {
+        severity: sev,
+        file: file.clone(),
+        line,
+        symbol: symbol.clone(),
+        category: category.clone(),
+        message: message.clone(),
+    })
+}
+
+priv fn register_c_name(
+    mut map: Map<str, bindgen.ir.DeclId>,
+    move name: str,
+    decl_id: bindgen.ir.DeclId,
+    unit: bindgen.ir.TranslationUnit,
+) {
+    if name.len() == 0 {
+        return
+    }
+    if map.lookup(name) is .Some(prev_id) {
+        if unit.get_decl_view(prev_id) is .Some(d) && d.kind is .Record(pr) && !pr.is_definition {
+            map.insert(name, decl_id)
+        }
+        return
+    }
+    map.insert(name, decl_id)
+}
+
+priv fn build_c_header_index(unit: bindgen.ir.TranslationUnit) -> CHeaderIndex {
+    let fns_by_sym = Map.new<str, bindgen.ir.DeclId>()
+    let globals_by_sym = Map.new<str, bindgen.ir.DeclId>()
+    let records_by_name = Map.new<str, bindgen.ir.DeclId>()
+    let record_names_by_id = Map.new<u64, str>()
+    let enums_by_name = Map.new<str, bindgen.ir.DeclId>()
+    let enum_names_by_id = Map.new<u64, str>()
+    let enum_consts_by_name = Map.new<str, (bindgen.ir.DeclId, u64)>()
+    let constants_by_name = Map.new<str, bindgen.ir.DeclId>()
+
+    for id in unit.top_decls {
+        let idx = id.index()
+        let .Some(d) = unit.get_decl_view(id) else { continue }
+        match d.kind {
+            .Function(f) => {
+                if !fns_by_sym.contains(f.c_symbol) {
+                    fns_by_sym.insert(f.c_symbol.clone(), id)
+                }
+            }
+            .GlobalVar(g) => {
+                if !globals_by_sym.contains(g.c_symbol) {
+                    globals_by_sym.insert(g.c_symbol.clone(), id)
+                }
+            }
+            .Record(_) => {
+                if d.name is .Some(n) {
+                    register_c_name(mut records_by_name, n.clone(), id, unit)
+                    record_names_by_id.insert(idx, n.clone())
+                }
+            }
+            .Enum(e) => {
+                if d.name is .Some(n) {
+                    if !enums_by_name.contains(n) {
+                        enums_by_name.insert(n.clone(), id)
+                    }
+                    enum_names_by_id.insert(idx, n.clone())
+                }
+                for ci in 0..e.constants.len() {
+                    let ec = e.constants[ci]
+                    if !enum_consts_by_name.contains(ec.name) {
+                        enum_consts_by_name.insert(ec.name.clone(), (id, ci))
+                    }
+                }
+            }
+            .Typedef(td) => {
+                if d.name is .Some(td_name) {
+                    let base = unwrap_typedef_id(unit, td.target_ty, 0)
+                    if unit.get_type_view(base) is .Some(tn) {
+                        match tn.kind {
+                            .RecordRef { decl } => {
+                                register_c_name(mut records_by_name, td_name.clone(), decl, unit)
+                                if !record_names_by_id.contains(decl.index()) {
+                                    record_names_by_id.insert(decl.index(), td_name.clone())
+                                }
+                            }
+                            .EnumRef { decl } => {
+                                if !enums_by_name.contains(td_name) {
+                                    enums_by_name.insert(td_name.clone(), decl)
+                                }
+                                if !enum_names_by_id.contains(decl.index()) {
+                                    enum_names_by_id.insert(decl.index(), td_name.clone())
+                                }
+                            }
+                            .Pointer { pointee, .. } => {
+                                let pbase = unwrap_typedef_id(unit, pointee, 0)
+                                if unit.get_type_view(pbase) is .Some(pt) {
+                                    if pt.kind is .RecordRef { decl } {
+                                        register_c_name(mut records_by_name, td_name.clone(), decl, unit)
+                                    }
+                                }
+                            }
+                            .Scalar { .. } | .Array { .. } | .IncompleteArray { .. }
+                            | .TypedefRef { .. } | .FunctionProto { .. } | .Unsupported { .. } => {}
+                        }
+                    }
+                }
+            }
+            .Constant(_) => {
+                if d.name is .Some(cn) {
+                    constants_by_name.insert(cn.clone(), id)
+                }
+            }
+        }
+    }
+
+    CHeaderIndex {
+        fns_by_sym,
+        globals_by_sym,
+        records_by_name,
+        record_names_by_id,
+        enums_by_name,
+        enum_names_by_id,
+        enum_consts_by_name,
+        constants_by_name,
+    }
+}
+
+priv fn short_type_name(path: str) -> str {
+    if path.starts_with("std.ffi.") {
+        return path[8..path.len()]
+    }
+    if path.starts_with("std.option.") {
+        return path[11..path.len()]
+    }
+    path.clone()
+}
+
+priv fn resolve_blood_type(
+    ctx: AuditCtx,
+    files: Vec<BloodParsedFile>,
+    file_idx: u64,
+    ty_id: BloodTypeId,
+    depth: u64,
+) -> (u64, BloodTypeId) {
+    if depth > 16 || file_idx >= files.len() {
+        return (file_idx, ty_id)
+    }
+    let f = files[file_idx]
+    let .Some(node) = f.get_type_view(ty_id) else { return (file_idx, ty_id) }
+    match node {
+        .Named { path, args } => {
+            if args.len() == 0 {
+                if ctx.blood_aliases.lookup(path) is .Some(aref) {
+                    let target_f = files[aref.file_idx]
+                    let target_id = target_f.type_aliases[aref.alias_idx].target
+                    return resolve_blood_type(ctx, files, aref.file_idx, target_id, depth + 1)
+                }
+            }
+            (file_idx, ty_id)
+        }
+        .Tuple(_) | .Slice { .. } | .FixedArray { .. } | .FnPtr { .. } | .Unknown(_) => {
+            (file_idx, ty_id)
+        }
+    }
+}
+
+priv fn strip_c_type_prefix(name: str) -> str {
+    if name.starts_with("C_") && name.len() > 2 {
+        return name[2..name.len()]
+    }
+    name.clone()
+}
+
+priv fn lookup_c_record_decl(ctx: AuditCtx, blood_name: str) -> Option<bindgen.ir.DeclId> {
+    if ctx.c_idx.records_by_name.lookup(blood_name) is .Some(id) {
+        return .Some(id)
+    }
+    let unpref = strip_c_type_prefix(blood_name)
+    if unpref != blood_name {
+        return ctx.c_idx.records_by_name.lookup(unpref)
+    }
+    .None
+}
+
+priv fn lookup_c_enum_decl(ctx: AuditCtx, blood_name: str) -> Option<bindgen.ir.DeclId> {
+    if ctx.c_idx.enums_by_name.lookup(blood_name) is .Some(id) {
+        return .Some(id)
+    }
+    let unpref = strip_c_type_prefix(blood_name)
+    if unpref != blood_name {
+        return ctx.c_idx.enums_by_name.lookup(unpref)
+    }
+    .None
+}
+
+priv fn is_blood_unit_type(f: view BloodParsedFile, tid: BloodTypeId) -> bool {
+    match f.get_type_view(tid) {
+        .Some(.Tuple(elems)) => elems.len() == 0
+        .Some(_) | .None => false
+    }
+}
+
+priv fn unwrap_option_arg(
+    ctx: AuditCtx,
+    files: Vec<BloodParsedFile>,
+    file_idx: u64,
+    tid: BloodTypeId,
+) -> (bool, u64, BloodTypeId) {
+    let resolved = resolve_blood_type(ctx, files, file_idx, tid, 0)
+    let rf = files[resolved.0]
+    if rf.get_type_view(resolved.1) is .Some(.Named { path, args }) {
+        if short_type_name(path) == "Option" && args.len() == 1 {
+            let inner = resolve_blood_type(ctx, files, resolved.0, args[0], 0)
+            return (true, inner.0, inner.1)
+        }
+    }
+    (false, resolved.0, resolved.1)
+}
+
+priv fn blood_scalar_kind(short: str) -> Option<bindgen.ir.ScalarKind> {
+    match short {
+        "bool" => .Some(.Bool)
+        "i8" => .Some(.I8)
+        "u8" => .Some(.U8)
+        "i16" => .Some(.I16)
+        "u16" => .Some(.U16)
+        "i32" => .Some(.I32)
+        "u32" => .Some(.U32)
+        "i64" => .Some(.I64)
+        "u64" => .Some(.U64)
+        "f32" => .Some(.F32)
+        "f64" => .Some(.F64)
+        "CLong" => .Some(.CLong)
+        "CULong" => .Some(.CULong)
+        "CSize" => .Some(.SizeT)
+        "CSsize" => .Some(.SSizeT)
+        _ => .None
+    }
+}
+
+priv fn c_scalar_matches_blood(c_kind: bindgen.ir.ScalarKind, b_kind: bindgen.ir.ScalarKind) -> bool {
+    match c_kind {
+        .Void => false
+        .Bool => b_kind is .Bool
+        .CharS | .I8 => b_kind is .I8
+        .CharU | .U8 => b_kind is .U8
+        .I16 => b_kind is .I16
+        .U16 => b_kind is .U16
+        .I32 | .CInt => b_kind is .I32
+        .U32 | .CUInt => b_kind is .U32
+        .I64 | .CLongLong => b_kind is .I64
+        .U64 | .CULongLong => b_kind is .U64
+        .CLong => b_kind is .CLong
+        .CULong => b_kind is .CULong
+        .SizeT => b_kind is .SizeT
+        .SSizeT => b_kind is .SSizeT
+        .F32 => b_kind is .F32
+        .F64 => b_kind is .F64
+        .LongDouble | .I128 | .U128 => false
+    }
+}
+
+priv fn format_expected_c_scalar(k: bindgen.ir.ScalarKind) -> str {
+    match k {
+        .Void => "()"
+        .Bool => "bool"
+        .CharS | .I8 => "i8"
+        .CharU | .U8 => "u8"
+        .I16 => "i16"
+        .U16 => "u16"
+        .I32 | .CInt => "i32"
+        .U32 | .CUInt => "u32"
+        .I64 | .CLongLong => "i64"
+        .U64 | .CULongLong => "u64"
+        .CLong => "std.ffi.CLong"
+        .CULong => "std.ffi.CULong"
+        .SizeT => "std.ffi.CSize"
+        .SSizeT => "std.ffi.CSsize"
+        .F32 => "f32"
+        .F64 => "f64"
+        .LongDouble => "<unsupported long double>"
+        .I128 | .U128 => "<unsupported 128-bit int>"
+    }
+}
+
+priv fn compute_blood_type_layout(
+    ctx: AuditCtx,
+    unit: bindgen.ir.TranslationUnit,
+    files: Vec<BloodParsedFile>,
+    file_idx: u64,
+    tid: BloodTypeId,
+    depth: u64,
+) -> Option<bindgen.ir.AbiLayout> {
+    if depth > 16 {
+        return .None
+    }
+    let res = resolve_blood_type(ctx, files, file_idx, tid, 0)
+    let rf = files[res.0]
+    let .Some(node) = rf.get_type_view(res.1) else { return .None }
+    match node {
+        .Tuple(elems) => if elems.len() == 0 {
+            .Some(bindgen.ir.AbiLayout { size: 0, align: 1 })
+        } else {
+            .None
+        }
+        .Slice { .. } => .None
+        .FixedArray { elem, len } => {
+            let l = len?
+            let inner = compute_blood_type_layout(ctx, unit, files, res.0, elem, depth + 1)?
+            .Some(bindgen.ir.AbiLayout { size: inner.size * l, align: inner.align })
+        }
+        .FnPtr { .. } => .Some(bindgen.ir.AbiLayout { size: 8, align: 8 })
+        .Unknown(_) => .None
+        .Named { path, args } => {
+            let short = short_type_name(path)
+            if short == "Ptr" || short == "MutPtr" || short == "CFn" {
+                return .Some(bindgen.ir.AbiLayout { size: 8, align: 8 })
+            }
+            if short == "Option" || short == "CStr" || short == "str" || short == "Vec" {
+                return .None
+            }
+            if blood_scalar_kind(short) is .Some(sk) {
+                return scalar_abi_layout(sk)
+            }
+            if ctx.blood_structs.lookup(short) is .Some(sref) {
+                let st_file = files[sref.file_idx]
+                let st = st_file.structs[sref.struct_idx]
+                if st.repr is .None {
+                    return .None
+                }
+                if st.repr is .Transparent {
+                    if st.fields.len() == 1 {
+                        return compute_blood_type_layout(ctx, unit, files, sref.file_idx, st.fields[0].ty, depth + 1)
+                    }
+                    return .None
+                }
+                return compute_blood_struct_layout(ctx, unit, files, sref.file_idx, st, depth + 1)
+            }
+            if args.len() == 0 {
+                if lookup_c_enum_decl(ctx, short) is .Some(eid) {
+                    return compute_enum_layout(unit, eid)
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn compute_blood_struct_layout(
+    ctx: AuditCtx,
+    unit: bindgen.ir.TranslationUnit,
+    files: Vec<BloodParsedFile>,
+    file_idx: u64,
+    st: view BloodStructDecl,
+    depth: u64,
+) -> Option<bindgen.ir.AbiLayout> {
+    if depth > 16 || st.fields.len() == 0 {
+        return .None
+    }
+    if st.repr is .CUnion {
+        let max_sz: u64 = 0
+        let max_al: u64 = 1
+        for f in st.fields {
+            let fl = compute_blood_type_layout(ctx, unit, files, file_idx, f.ty, depth + 1)?
+            if fl.size > max_sz { max_sz = fl.size }
+            if fl.align > max_al { max_al = fl.align }
+        }
+        if st.explicit_align is .Some(ea) && ea > max_al {
+            max_al = ea
+        }
+        return .Some(bindgen.ir.AbiLayout { size: round_up_u64(max_sz, max_al), align: max_al })
+    }
+    let off: u64 = 0
+    let max_al: u64 = 1
+    for f in st.fields {
+        let fl = compute_blood_type_layout(ctx, unit, files, file_idx, f.ty, depth + 1)?
+        off = round_up_u64(off, fl.align) + fl.size
+        if fl.align > max_al { max_al = fl.align }
+    }
+    if st.explicit_align is .Some(ea) && ea > max_al {
+        max_al = ea
+    }
+    .Some(bindgen.ir.AbiLayout { size: round_up_u64(off, max_al), align: max_al })
+}
+
+priv fn format_blood_type_summary(f: view BloodParsedFile, tid: BloodTypeId, depth: u64) -> str {
+    if depth > 8 {
+        return "..."
+    }
+    let .Some(node) = f.get_type_view(tid) else { return "?" }
+    match node {
+        .Named { path, args } => {
+            if args.len() == 0 {
+                return path.clone()
+            }
+            let parts: Vec<str> = []
+            for a in args {
+                parts.push(format_blood_type_summary(f, a, depth + 1))
+            }
+            "${path}<${std.text.join(parts, ", ")}>"
+        }
+        .Tuple(elems) => {
+            let parts: Vec<str> = []
+            for e in elems {
+                parts.push(format_blood_type_summary(f, e, depth + 1))
+            }
+            "(${std.text.join(parts, ", ")})"
+        }
+        .Slice { elem } => "[${format_blood_type_summary(f, elem, depth + 1)}]"
+        .FixedArray { elem, len } => match len {
+            .Some(n) => "[${format_blood_type_summary(f, elem, depth + 1)}; ${n}]"
+            .None => "[${format_blood_type_summary(f, elem, depth + 1)}; ?]"
+        }
+        .FnPtr { params, ret } => {
+            let parts: Vec<str> = []
+            for pr in params {
+                let p_s = format_blood_type_summary(f, pr.ty, depth + 1)
+                let pref = match pr.passing {
+                    .Move => "move "
+                    .Mut => "mut "
+                    .PtrBorrow => "@ptr "
+                    .PtrMut => "@ptr mut "
+                    .Borrow => ""
+                }
+                parts.push("${pref}${p_s}")
+            }
+            let base = "fn(${std.text.join(parts, ", ")})"
+            if ret is .Some(rt) {
+                "${base} -> ${format_blood_type_summary(f, rt, depth + 1)}"
+            } else {
+                base
+            }
+        }
+        .Unknown(raw) => raw.clone()
+    }
+}
+
+priv fn is_blood_transparent_handle(ctx: AuditCtx, files: Vec<BloodParsedFile>, blood_name: str) -> bool {
+    let .Some(sref) = ctx.blood_structs.lookup(blood_name) else { return false }
+    let st = files[sref.file_idx].structs[sref.struct_idx]
+    if !(st.repr is .Transparent) || st.fields.len() != 1 {
+        return false
+    }
+    let fld = st.fields[0]
+    if fld.is_pub {
+        return false
+    }
+    let rf = resolve_blood_type(ctx, files, sref.file_idx, fld.ty, 0)
+    if files[rf.0].get_type_view(rf.1) is .Some(.Named { path, args }) {
+        return args.len() == 0 && path == "u64"
+    }
+    false
+}
+
+priv fn audit_struct_field_forbidden_types(
+    ctx: AuditCtx,
+    files: Vec<BloodParsedFile>,
+    file_idx: u64,
+    tid: BloodTypeId,
+) -> Option<str> {
+    let res = resolve_blood_type(ctx, files, file_idx, tid, 0)
+    let rf = files[res.0]
+    let .Some(node) = rf.get_type_view(res.1) else { return .None }
+    match node {
+        .Named { path, .. } => {
+            let short = short_type_name(path)
+            if short == "Option" || short == "CStr" {
+                return .Some("`Option<...>` and `std.ffi.CStr` are 16 bytes in Blood structs (use `std.ffi.Ptr<T>` / `MutPtr<T>` or a `@repr(transparent)` handle)")
+            }
+            if short == "str" || short == "Vec" || short == "Map" || short == "Set" {
+                return .Some("Blood managed type `${short}` is not C-ABI layout compatible inside `@repr(C)` structs")
+            }
+            .None
+        }
+        .FnPtr { .. } => .Some("bare `fn(...)` inside `@repr(C)` struct; wrap in `std.ffi.CFn<...>`"),
+        .Slice { .. } => .Some("slice `[T]` has no fixed size inside `@repr(C)` struct; use `Ptr<T>`/`MutPtr<T>` or fixed array `[T; N]`"),
+        .Tuple(_) | .FixedArray { .. } | .Unknown(_) => .None
+    }
+}
+
+priv fn record_decl_matches_blood_name(ctx: AuditCtx, rec_decl_idx: u64, blood_name: str) -> bool {
+    if lookup_c_record_decl(ctx, blood_name) is .Some(resolved_id) {
+        return resolved_id.index() == rec_decl_idx
+    }
+    false
+}
+
+priv fn enum_decl_matches_blood_name(ctx: AuditCtx, enum_decl_idx: u64, blood_name: str) -> bool {
+    if lookup_c_enum_decl(ctx, blood_name) is .Some(resolved_id) {
+        return resolved_id.index() == enum_decl_idx
+    }
+    false
+}
+
+priv fn check_pointee_compat(
+    ctx: AuditCtx,
+    unit: bindgen.ir.TranslationUnit,
+    files: Vec<BloodParsedFile>,
+    b_file_idx: u64,
+    b_elem_id: BloodTypeId,
+    c_pointee_id: bindgen.ir.TypeId,
+    c_qual: bindgen.ir.Qualifiers,
+    allow_void_u8: bool,
+    depth: u64,
+) -> Option<str> {
+    if depth > 12 {
+        return .None
+    }
+    let c_base = unwrap_typedef_id(unit, c_pointee_id, 0)
+    let .Some(c_node) = unit.get_type_view(c_base) else { return .None }
+    let b_res = resolve_blood_type(ctx, files, b_file_idx, b_elem_id, 0)
+    let bf = files[b_res.0]
+    let .Some(b_node) = bf.get_type_view(b_res.1) else { return .None }
+
+    match c_node.kind {
+        .Scalar { kind: .Void } => {
+            if is_blood_unit_type(bf, b_res.1) {
+                return .None
+            }
+            if allow_void_u8 && b_node is .Named { path, args } {
+                let short = short_type_name(path)
+                if args.len() == 0 && (short == "u8" || short == "i8") {
+                    return .None
+                }
+            }
+            .Some("C `void *` expects `()` (or `u8` for `@ptr` slices), found `${format_blood_type_summary(bf, b_res.1, 0)}`")
+        }
+        .Pointer { .. } | .IncompleteArray { .. } => {
+            // C `T **` commonly binds as `Ptr<u64>` / `MutPtr<u64>` or nested `Ptr<Ptr<...>>`.
+            if b_node is .Named { path, args } {
+                let short = short_type_name(path)
+                if args.len() == 0 && short == "u64" {
+                    return .None
+                }
+                if short == "Ptr" || short == "MutPtr" || short == "Option" {
+                    return .None
+                }
+            }
+            if b_node is .Tuple(elems) && elems.len() == 0 {
+                return .Some("double pointer in C expects `u64` or nested `Ptr<...>`, not `()`")
+            }
+            .None
+        }
+        _ => check_abi_type_match(ctx, unit, files, b_res.0, b_res.1, c_base, .StructField, .Borrow, depth + 1, c_qual)
+    }
+}
+
+priv fn check_abi_type_match(
+    ctx: AuditCtx,
+    unit: bindgen.ir.TranslationUnit,
+    files: Vec<BloodParsedFile>,
+    b_file_idx: u64,
+    b_ty_id: BloodTypeId,
+    c_ty_id: bindgen.ir.TypeId,
+    slot: TypeSlot,
+    b_passing: BloodParamPassing,
+    depth: u64,
+    _parent_qual: bindgen.ir.Qualifiers,
+) -> Option<str> {
+    if depth > 12 {
+        return .None
+    }
+    let c_base = unwrap_typedef_id(unit, c_ty_id, 0)
+    let .Some(c_node) = unit.get_type_view(c_base) else { return .None }
+    let b_opt = unwrap_option_arg(ctx, files, b_file_idx, b_ty_id)
+    let has_opt = b_opt.0
+    let bf = files[b_opt.1]
+    let .Some(b_node) = bf.get_type_view(b_opt.2) else { return .None }
+    let b_short = match b_node {
+        .Named { path, .. } => short_type_name(path)
+        _ => ""
+    }
+
+    match c_node.kind {
+        .Scalar { kind } => {
+            if kind is .Void {
+                if !has_opt && is_blood_unit_type(bf, b_opt.2) {
+                    return .None
+                }
+                return .Some("C `void` expects unit `()`, found `${format_blood_type_summary(bf, b_ty_id, 0)}`")
+            }
+            if has_opt {
+                return .Some("C scalar `${format_expected_c_scalar(kind)}` cannot use `Option<...>`")
+            }
+            if slot is .FnParam | .CallbackParam && !(b_passing is .Borrow) {
+                return .Some("C scalar expects borrow parameter, not `move`/`mut`/`@ptr`")
+            }
+            if slot is .CallbackParam && (kind is .CLong | .CULong | .SizeT | .SSizeT) {
+                return .Some("target-sized C integer `${format_expected_c_scalar(kind)}` cannot cross on Blood C callback parameters")
+            }
+            if b_node is .Named { args, .. } && args.len() == 0 {
+                if blood_scalar_kind(b_short) is .Some(bk) {
+                    if c_scalar_matches_blood(kind, bk) {
+                        return .None
+                    }
+                    return .Some("expected `${format_expected_c_scalar(kind)}`, found `${b_short}`")
+                }
+                if ctx.blood_structs.lookup(b_short) is .Some(sref) {
+                    let st = files[sref.file_idx].structs[sref.struct_idx]
+                    if st.repr is .Transparent && st.fields.len() == 1 {
+                        return check_abi_type_match(ctx, unit, files, sref.file_idx, st.fields[0].ty, c_base, slot, b_passing, depth + 1, _parent_qual)
+                    }
+                }
+            }
+            .Some("expected `${format_expected_c_scalar(kind)}`, found `${format_blood_type_summary(bf, b_ty_id, 0)}`")
+        }
+        .EnumRef { decl } => {
+            if has_opt {
+                return .Some("C enum cannot cross FFI inside `Option<...>`")
+            }
+            if slot is .FnParam | .CallbackParam && !(b_passing is .Borrow) {
+                return .Some("C enum passes by value (borrow parameter), not `move`/`mut`/`@ptr`")
+            }
+            if b_node is .Named { args, .. } && args.len() == 0 {
+                if enum_decl_matches_blood_name(ctx, decl.index(), b_short) {
+                    return .None
+                }
+                let expected_repr = enum_fallback_repr(unit, decl)
+                if blood_scalar_kind(b_short) is .Some(bk) && format_expected_c_scalar(bk) == expected_repr {
+                    return .None
+                }
+                if ctx.blood_structs.lookup(b_short) is .Some(sref) {
+                    let st = files[sref.file_idx].structs[sref.struct_idx]
+                    if st.repr is .Transparent && st.fields.len() == 1 {
+                        let rf = resolve_blood_type(ctx, files, sref.file_idx, st.fields[0].ty, 0)
+                        if files[rf.0].get_type_view(rf.1) is .Some(.Named { path: fp, .. }) {
+                            if short_type_name(fp) == expected_repr {
+                                return .None
+                            }
+                            return .Some("enum repr width/signedness mismatch: C enum is `${expected_repr}`, Blood wrapper uses `${fp}`")
+                        }
+                    }
+                }
+                return .Some("expected enum `${ctx.c_idx.enum_names_by_id.get_cloned(decl.index()) ?? expected_repr}` (`${expected_repr}`), found `${b_short}`")
+            }
+            .Some("expected enum representation, found `${format_blood_type_summary(bf, b_ty_id, 0)}`")
+        }
+        .RecordRef { decl } => {
+            if has_opt {
+                return .Some("C record passed by value cannot be wrapped in `Option<...>`")
+            }
+            if slot is .FnParam | .CallbackParam && !(b_passing is .Move) {
+                return .Some("C takes struct/union by value; Blood parameter requires `move`")
+            }
+            if b_node is .Named { args, .. } && args.len() == 0 {
+                if is_blood_transparent_handle(ctx, files, b_short) {
+                    return .Some("opaque handle `${b_short}` cannot match C record passed by value")
+                }
+                if record_decl_matches_blood_name(ctx, decl.index(), b_short) {
+                    return .None
+                }
+                if ctx.blood_structs.lookup(b_short) is .Some(sref) {
+                    let st = files[sref.file_idx].structs[sref.struct_idx]
+                    if st.repr is .Transparent && st.fields.len() == 1 && st.fields[0].is_pub {
+                        return check_abi_type_match(ctx, unit, files, sref.file_idx, st.fields[0].ty, c_base, slot, b_passing, depth + 1, _parent_qual)
+                    }
+                }
+                let cname = ctx.c_idx.record_names_by_id.get_cloned(decl.index()) ?? "<record>"
+                return .Some("expected record `${cname}`, found `${b_short}`")
+            }
+            .Some("expected C record value, found `${format_blood_type_summary(bf, b_ty_id, 0)}`")
+        }
+        .Array { elem, len, elem_qual } => {
+            if slot is .FnParam | .CallbackParam {
+                return check_pointer_compat(ctx, unit, files, b_file_idx, b_ty_id, elem, elem_qual, slot, b_passing, depth)
+            }
+            if len == 0 {
+                return .Some("zero-length C array cannot map inside `@repr(C)` struct")
+            }
+            if b_node is .FixedArray { elem: b_elem, len: b_len } {
+                if b_len is .Some(bl) && bl != len {
+                    return .Some("fixed array length mismatch: C has `[${len}]`, Blood has `[${bl}]`")
+                }
+                return check_abi_type_match(ctx, unit, files, b_opt.1, b_elem, elem, .StructField, .Borrow, depth + 1, elem_qual)
+            }
+            .Some("expected fixed array `[..; ${len}]`, found `${format_blood_type_summary(bf, b_ty_id, 0)}`")
+        }
+        .IncompleteArray { elem, elem_qual } => {
+            if slot is .StructField {
+                return .Some("C flexible array member cannot be embedded in `@repr(C)` struct")
+            }
+            check_pointer_compat(ctx, unit, files, b_file_idx, b_ty_id, elem, elem_qual, slot, b_passing, depth)
+        }
+        .Pointer { pointee, pointee_qual } => {
+            check_pointer_compat(ctx, unit, files, b_file_idx, b_ty_id, pointee, pointee_qual, slot, b_passing, depth)
+        }
+        .FunctionProto { .. } => .Some("bare C function type without pointer")
+        .TypedefRef { .. } => .None
+        .Unsupported { spelling, .. } => .Some("C type `${spelling}` is not supported across Blood FFI")
+    }
+}
+
+priv fn check_pointer_compat(
+    ctx: AuditCtx,
+    unit: bindgen.ir.TranslationUnit,
+    files: Vec<BloodParsedFile>,
+    b_file_idx: u64,
+    b_ty_id: BloodTypeId,
+    c_pointee_id: bindgen.ir.TypeId,
+    qual: bindgen.ir.Qualifiers,
+    slot: TypeSlot,
+    b_passing: BloodParamPassing,
+    depth: u64,
+) -> Option<str> {
+    let p_base = unwrap_typedef_id(unit, c_pointee_id, 0)
+    let .Some(p_node) = unit.get_type_view(p_base) else { return .None }
+    let b_opt = unwrap_option_arg(ctx, files, b_file_idx, b_ty_id)
+    let has_opt = b_opt.0
+    let bf = files[b_opt.1]
+    let .Some(b_node) = bf.get_type_view(b_opt.2) else { return .None }
+
+    if p_node.kind is .FunctionProto { proto } {
+        if proto.is_variadic {
+            return .Some("variadic C function pointer cannot cross Blood FFI")
+        }
+        let fn_node: Option<view BloodTypeNode> = match b_node {
+            .FnPtr { .. } => .Some(b_node)
+            .Named { path, args } => {
+                if short_type_name(path) == "CFn" && args.len() == 1 {
+                    let inner = resolve_blood_type(ctx, files, b_opt.1, args[0], 0)
+                    files[inner.0].get_type_view(inner.1)
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        let .Some(.FnPtr { params: b_params, ret: b_ret }) = fn_node else {
+            return .Some("expected function pointer `fn(...)`, found `${format_blood_type_summary(bf, b_ty_id, 0)}`")
+        }
+        if slot is .StructField && !(b_node is .Named { path, .. } && short_type_name(path) == "CFn") {
+            return .Some("struct callback field must be `std.ffi.CFn<fn(...)>` rather than bare `fn(...)`")
+        }
+        if b_params.len() != proto.params.len() {
+            return .Some("callback parameter count mismatch: Blood has ${b_params.len()}, C has ${proto.params.len()}")
+        }
+        for i in 0..proto.params.len() {
+            if check_abi_type_match(ctx, unit, files, b_opt.1, b_params[i].ty, proto.params[i], .CallbackParam, b_params[i].passing, depth + 1, bindgen.ir.Qualifiers {}) is .Some(err) {
+                return .Some("callback param ${i}: ${err}")
+            }
+        }
+        let ret_base = unwrap_typedef_id(unit, proto.ret, 0)
+        let c_ret_void = unit.get_type_view(ret_base) is .Some(rt) && rt.kind is .Scalar { kind: .Void }
+        if c_ret_void {
+            if b_ret is .Some(brt) && !is_blood_unit_type(bf, brt) {
+                return .Some("callback returns `void` in C, but Blood specifies `${format_blood_type_summary(bf, brt, 0)}`")
+            }
+        } else {
+            let .Some(brt) = b_ret else {
+                return .Some("callback has non-void return in C, omitted in Blood")
+            }
+            if check_abi_type_match(ctx, unit, files, b_opt.1, brt, proto.ret, .CallbackReturn, .Borrow, depth + 1, bindgen.ir.Qualifiers {}) is .Some(rerr) {
+                return .Some("callback return: ${rerr}")
+            }
+        }
+        return .None
+    }
+
+    // Detect `@ptr` slice (`[T]` or `Option<[T]>`) vs bare `[T]` (2-arg trap!).
+    if b_node is .Slice { elem } {
+        if !(slot is .FnParam) {
+            return .Some("slice `[T]` cannot represent C pointer in this position")
+        }
+        if !(b_passing is .PtrBorrow | .PtrMut) {
+            return .Some("bare slice `[T]` passes 2 C arguments `(ptr, size_t)`; add `@ptr` for a 1-arg C pointer")
+        }
+        let b_is_mut_slice = (b_passing is .PtrMut) && !has_opt
+        if qual.is_const && b_is_mut_slice {
+            return .Some("C takes `const` pointer; `@ptr mut [T]` grants unneeded write access")
+        }
+        if !qual.is_const && !(b_passing is .PtrMut) {
+            return .Some("C pointer is non-const (`mut`); use `@ptr mut [T]` instead of immutable `@ptr` slice")
+        }
+        return check_pointee_compat(ctx, unit, files, b_opt.1, elem, p_base, qual, true, depth + 1)
+    }
+
+    if b_node is .Named { path, args } {
+        let short = short_type_name(path)
+        if short == "CStr" && args.len() == 0 {
+            if p_node.kind is .Scalar { kind } && (kind is .CharS | .CharU | .I8 | .U8) {
+                if !qual.is_const {
+                    return .Some("C parameter is non-const `char *`; `std.ffi.CStr` is read-only (`const char *`)")
+                }
+                if slot is .StructField {
+                    return .Some("`std.ffi.CStr` is 16 bytes inside structs; use `std.ffi.Ptr<i8>`")
+                }
+                return .None
+            }
+            return .Some("`std.ffi.CStr` only matches `const char *`")
+        }
+
+        if (short == "Ptr" || short == "MutPtr") && args.len() == 1 {
+            let b_mut = short == "MutPtr"
+            if slot is .FnParam && !(b_passing is .Borrow) {
+                return .Some("pointer parameter should be passed by borrow, not `move`/`mut`")
+            }
+            if qual.is_const && b_mut {
+                return .Some("C pointer is `const`; Blood uses mutable `MutPtr` instead of `Ptr`")
+            }
+            if !qual.is_const && !b_mut {
+                return .Some("C pointer is non-const; Blood `Ptr` omits mutability (`MutPtr` expected)")
+            }
+            return check_pointee_compat(ctx, unit, files, b_opt.1, args[0], p_base, qual, true, depth + 1)
+        }
+
+        if p_node.kind is .RecordRef { decl } {
+            // Struct passed via Blood borrow (`s: Struct` = `const Struct *`, `mut s: Struct` = `Struct *`)
+            // OR via opaque handle (`H` / `Option<H>`).
+            if args.len() == 0 && record_decl_matches_blood_name(ctx, decl.index(), short) {
+                if is_blood_transparent_handle(ctx, files, short) {
+                    return .None
+                }
+                if slot is .FnParam && !(b_passing is .Mut | .Borrow) {
+                    return .Some("record pointer parameter cannot use `move`")
+                }
+                if slot is .FnParam {
+                    if qual.is_const && (b_passing is .Mut) {
+                        return .Some("C takes `const` struct pointer; remove `mut`")
+                    }
+                    if !qual.is_const && (b_passing is .Borrow) && !has_opt {
+                        return .Some("C takes non-const struct pointer; add `mut` (or use `Option<MutPtr<${short}>>`)")
+                    }
+                }
+                return .None
+            }
+            if is_blood_transparent_handle(ctx, files, short) {
+                return .None
+            }
+        }
+    }
+
+    .Some("expected pointer-compatible Blood type, found `${format_blood_type_summary(bf, b_ty_id, 0)}`")
+}
+
+priv fn check_blood_struct(
+    mut ctx: AuditCtx,
+    unit: bindgen.ir.TranslationUnit,
+    files: Vec<BloodParsedFile>,
+    file_idx: u64,
+    st: view BloodStructDecl,
+) {
+    if st.repr is .None {
+        return
+    }
+    let fpath = files[file_idx].file_path.clone()
+    if st.repr is .Transparent {
+        if lookup_c_enum_decl(ctx, st.name) is .Some(c_enum_id) {
+            ctx.structs_checked += 1
+            if st.fields.len() != 1 {
+                push_finding(mut ctx, .Error, fpath, st.line, st.name, "enum", "transparent enum wrapper must have exactly 1 scalar field")
+                return
+            }
+            if unit.get_decl_view(c_enum_id) is .Some(ed) {
+                if ed.kind is .Enum(e) {
+                    let expected_repr = enum_repr_type(unit, e)
+                    let rf = resolve_blood_type(ctx, files, file_idx, st.fields[0].ty, 0)
+                    let ft = format_blood_type_summary(files[rf.0], rf.1, 0)
+                    if short_type_name(ft) != expected_repr {
+                        push_finding(mut ctx, .Error, fpath, st.line, st.name, "enum", "C enum uses `${expected_repr}`, Blood wrapper field has `${ft}`")
+                    }
+                }
+            }
+            return
+        }
+        if lookup_c_record_decl(ctx, st.name) is .Some(_) {
+            ctx.structs_checked += 1
+        }
+        return
+    }
+
+    let .Some(c_rec_id) = lookup_c_record_decl(ctx, st.name) else {
+        push_finding(mut ctx, .Warning, fpath, st.line, st.name, "struct", "`@repr(C)` struct `${st.name}` has no matching record in C header")
+        return
+    }
+    ctx.structs_checked += 1
+    let .Some(cd) = unit.get_decl_view(c_rec_id) else { return }
+    let .Record(r) = cd.kind else { return }
+    if !r.is_definition {
+        push_finding(mut ctx, .Error, fpath, st.line, st.name, "struct", "C record `${st.name}` is forward-declared/opaque; use `@repr(transparent) struct ${st.name} { priv raw: u64 }`")
+        return
+    }
+    let is_c_union = r.kind is .Union
+    let is_b_union = st.repr is .CUnion
+    if is_c_union != is_b_union {
+        push_finding(mut ctx, .Error, fpath, st.line, st.name, "layout", "C/Blood kind mismatch (`struct` vs `union`)")
+        return
+    }
+    let .Some(c_layout) = r.layout else { return }
+
+    // Check forbidden Blood-managed/16-byte types first on every field.
+    for fld in st.fields {
+        if audit_struct_field_forbidden_types(ctx, files, file_idx, fld.ty) is .Some(reason) {
+            push_finding(mut ctx, .Error, fpath, fld.line, "${st.name}.${fld.name}", "layout", reason)
+        }
+    }
+
+    // Opaque padded byte-storage check (`priv raw_bytes: [u8; N]`)
+    if st.fields.len() == 1 {
+        let f0 = resolve_blood_type(ctx, files, file_idx, st.fields[0].ty, 0)
+        if files[f0.0].get_type_view(f0.1) is .Some(.FixedArray { elem, len: .Some(arr_len) }) {
+            let ef = resolve_blood_type(ctx, files, f0.0, elem, 0)
+            if files[ef.0].get_type_view(ef.1) is .Some(.Named { path, .. }) && short_type_name(path) == "u8" {
+                if arr_len != c_layout.size {
+                    push_finding(mut ctx, .Error, fpath, st.line, st.name, "layout", "opaque storage size mismatch: C is ${c_layout.size} bytes, Blood `[u8; ${arr_len}]`")
+                }
+                let b_align = st.explicit_align ?? 1
+                if b_align != c_layout.align {
+                    push_finding(mut ctx, .Error, fpath, st.line, st.name, "layout", "opaque storage alignment mismatch: C is @align(${c_layout.align}), Blood has @align(${b_align})")
+                }
+                return
+            }
+        }
+    }
+
+    if st.fields.len() != r.fields.len() {
+        push_finding(mut ctx, .Error, fpath, st.line, st.name, "layout", "field count mismatch: C record has ${r.fields.len()} fields, Blood declares ${st.fields.len()}")
+        return
+    }
+
+    let sim_off: u64 = 0
+    let sim_align: u64 = 1
+    let layout_ok = true
+    for i in 0..r.fields.len() {
+        let cf = r.fields[i]
+        let bf = st.fields[i]
+        if cf.bitfield_width is .Some(bw) {
+            push_finding(mut ctx, .Error, fpath, bf.line, "${st.name}.${bf.name}", "layout", "C field is a ${bw}-bit bitfield; use `--opaque-unsupported` byte storage `[u8; ${c_layout.size}]`")
+            layout_ok = false
+            continue
+        }
+        if is_b_union {
+            let b_res = resolve_blood_type(ctx, files, file_idx, bf.ty, 0)
+            if files[b_res.0].get_type_view(b_res.1) is .Some(.Named { path, .. }) {
+                let s = short_type_name(path)
+                if s == "CLong" || s == "CULong" || s == "CSize" || s == "CSsize" {
+                    push_finding(mut ctx, .Error, fpath, bf.line, "${st.name}.${bf.name}", "layout", "`@repr(C, union)` member cannot use target-sized C integer `${s}` in Blood")
+                }
+            }
+        }
+        if check_abi_type_match(ctx, unit, files, file_idx, bf.ty, cf.ty, .StructField, .Borrow, 0, bindgen.ir.Qualifiers {}) is .Some(terr) {
+            push_finding(mut ctx, .Error, fpath, bf.line, "${st.name}.${bf.name}", "type", terr)
+        }
+        match compute_blood_type_layout(ctx, unit, files, file_idx, bf.ty, 0) {
+            .Some(fl) => {
+                if fl.align > sim_align {
+                    sim_align = fl.align
+                }
+                if is_b_union {
+                    if cf.offset_bits != 0 {
+                        layout_ok = false
+                    }
+                    if fl.size > sim_off {
+                        sim_off = fl.size
+                    }
+                } else {
+                    sim_off = round_up_u64(sim_off, fl.align)
+                    if cf.offset_bits % 8 != 0 || sim_off != cf.offset_bits / 8 {
+                        push_finding(
+                            mut ctx,
+                            .Error,
+                            fpath,
+                            bf.line,
+                            "${st.name}.${bf.name}",
+                            "layout",
+                            "field offset mismatch: C is byte ${cf.offset_bits / 8}, Blood computes byte ${sim_off}",
+                        )
+                        layout_ok = false
+                    }
+                    sim_off += fl.size
+                }
+            }
+            .None => {
+                layout_ok = false
+            }
+        }
+    }
+
+    if layout_ok {
+        if st.explicit_align is .Some(ea) && ea > sim_align {
+            sim_align = ea
+        }
+        let total_size = round_up_u64(sim_off, sim_align)
+        if total_size != c_layout.size {
+            push_finding(mut ctx, .Error, fpath, st.line, st.name, "layout", "total size mismatch: C `sizeof` is ${c_layout.size}, Blood `@repr(C)` computes ${total_size}")
+        }
+        if sim_align != c_layout.align {
+            push_finding(mut ctx, .Error, fpath, st.line, st.name, "layout", "alignment mismatch: C `_Alignof` is ${c_layout.align}, Blood computes ${sim_align} (check `@align(${c_layout.align})`)")
+        }
+    }
+}
+
+priv fn check_service_fn(
+    mut ctx: AuditCtx,
+    unit: bindgen.ir.TranslationUnit,
+    files: Vec<BloodParsedFile>,
+    file_idx: u64,
+    m: view BloodServiceFn,
+    config: AuditConfig,
+) {
+    let fpath = files[file_idx].file_path.clone()
+    let bf = files[file_idx]
+    ctx.functions_checked += 1
+
+    let .Some(c_decl_id) = ctx.c_idx.fns_by_sym.lookup(m.c_symbol) else {
+        if ctx.c_idx.globals_by_sym.contains(m.c_symbol) {
+            push_finding(mut ctx, .Error, fpath, m.line, m.c_symbol, "symbol", "`${m.c_symbol}` is a C global variable, not a function; use a `--wrap-c` accessor")
+            return
+        }
+        if !config.allow_missing_external_symbols {
+            push_finding(mut ctx, .Error, fpath, m.line, m.c_symbol, "symbol", "C symbol `\"${m.c_symbol}\"` was not found in the header")
+        }
+        return
+    }
+
+    let .Some(cd) = unit.get_decl_view(c_decl_id) else { return }
+    let .Function(cfn) = cd.kind else { return }
+
+    if cfn.linkage is .StaticInline {
+        push_finding(mut ctx, .Error, fpath, m.line, m.c_symbol, "linkage", "C function `${m.c_symbol}` is `static inline` with no exported object symbol; wrap it via `--wrap-c`")
+        return
+    }
+    if cfn.is_variadic {
+        push_finding(mut ctx, .Error, fpath, m.line, m.c_symbol, "signature", "C function `${m.c_symbol}` is variadic (`...`); specialize a fixed-arity wrapper via `--wrap-c --variadic`")
+        return
+    }
+    if !(cfn.conv is .C) {
+        push_finding(mut ctx, .Error, fpath, m.line, m.c_symbol, "abi", "C function `${m.c_symbol}` uses an unsupported calling convention")
+        return
+    }
+
+    if m.params.len() != cfn.params.len() {
+        push_finding(mut ctx, .Error, fpath, m.line, m.c_symbol, "signature", "parameter count mismatch: C expects ${cfn.params.len()}, Blood declares ${m.params.len()}")
+        return
+    }
+
+    for i in 0..cfn.params.len() {
+        let bp = m.params[i]
+        let cp = cfn.params[i]
+        if check_abi_type_match(ctx, unit, files, file_idx, bp.ty, cp.ty, .FnParam, bp.passing, 0, bindgen.ir.Qualifiers {}) is .Some(perr) {
+            push_finding(mut ctx, .Error, fpath, bp.line, "${m.c_symbol}(${bp.name})", "param", perr)
+        }
+    }
+
+    let ret_base = unwrap_typedef_id(unit, cfn.ret_ty, 0)
+    let c_ret_void = unit.get_type_view(ret_base) is .Some(rt) && rt.kind is .Scalar { kind: .Void }
+    if c_ret_void {
+        if m.ret_ty is .Some(brt) && !is_blood_unit_type(bf, brt) {
+            push_finding(mut ctx, .Error, fpath, m.line, m.c_symbol, "return", "C returns `void`, but Blood declares `-> ${format_blood_type_summary(bf, brt, 0)}`")
+        }
+    } else {
+        match m.ret_ty {
+            .None => {
+                push_finding(mut ctx, .Error, fpath, m.line, m.c_symbol, "return", "C function returns non-void value (`${unit.types[ret_base.index()].c_spelling}`), omitted in Blood declaration")
+            }
+            .Some(brt) => {
+                if check_abi_type_match(ctx, unit, files, file_idx, brt, cfn.ret_ty, .FnReturn, .Borrow, 0, bindgen.ir.Qualifiers {}) is .Some(rerr) {
+                    push_finding(mut ctx, .Error, fpath, m.line, m.c_symbol, "return", rerr)
+                }
+            }
+        }
+    }
+}
+
+priv fn int_matches_c_signed(b_neg: bool, b_mag: u64, c_sv: i64) -> bool {
+    if b_neg {
+        if c_sv >= 0 {
+            return false
+        }
+        if b_mag == 9_223_372_036_854_775_808u64 {
+            return c_sv == (-9_223_372_036_854_775_807 - 1)
+        }
+        if b_mag > 9_223_372_036_854_775_808u64 {
+            return false
+        }
+        return (0 - b_mag.to_i64()) == c_sv
+    }
+    c_sv >= 0 && c_sv.to_u64() == b_mag
+}
+
+priv fn int_matches_c_unsigned(b_neg: bool, b_mag: u64, c_uv: u64) -> bool {
+    !b_neg && b_mag == c_uv
+}
+
+priv fn check_const_decl(
+    mut ctx: AuditCtx,
+    unit: bindgen.ir.TranslationUnit,
+    files: Vec<BloodParsedFile>,
+    file_idx: u64,
+    c: view BloodConstDecl,
+) {
+    let fpath = files[file_idx].file_path.clone()
+    if ctx.c_idx.constants_by_name.lookup(c.name) is .Some(cd_id) {
+        ctx.constants_checked += 1
+        let .Some(d) = unit.get_decl_view(cd_id) else { return }
+        let .Constant(cval) = d.kind else { return }
+        match cval {
+            .Signed(sv) => match c.value {
+                .Int { neg, mag } => {
+                    if !int_matches_c_signed(neg, mag, sv) {
+                        let got = if neg { "-${mag}" } else { "${mag}" }
+                        push_finding(mut ctx, .Error, fpath, c.line, c.name, "const", "constant value mismatch: C defines `${sv}`, Blood has `${got}`")
+                    }
+                }
+                .Other(_) => {}
+                .Float(_) | .Str(_) | .EnumRaw { .. } => {
+                    push_finding(mut ctx, .Error, fpath, c.line, c.name, "const", "constant kind mismatch: C defines integer `${sv}`")
+                }
+            }
+            .Unsigned(uv) => match c.value {
+                .Int { neg, mag } => {
+                    if !int_matches_c_unsigned(neg, mag, uv) {
+                        let got = if neg { "-${mag}" } else { "${mag}" }
+                        push_finding(mut ctx, .Error, fpath, c.line, c.name, "const", "constant value mismatch: C defines unsigned `${uv}`, Blood has `${got}`")
+                    }
+                }
+                .Other(_) => {}
+                .Float(_) | .Str(_) | .EnumRaw { .. } => {
+                    push_finding(mut ctx, .Error, fpath, c.line, c.name, "const", "constant kind mismatch: C defines unsigned integer `${uv}`")
+                }
+            }
+            .Float(raw_f) => match c.value {
+                .Float(got_f) => {
+                    let ok = try {
+                        let ef = std.num.parse_f64(raw_f)?
+                        let gf = std.num.parse_f64(got_f)?
+                        ef - gf == 0.0
+                    } catch {
+                        std.Malformed => raw_f == got_f
+                    }
+                    if !ok {
+                        push_finding(mut ctx, .Error, fpath, c.line, c.name, "const", "float constant mismatch: C defines `${raw_f}`, Blood has `${got_f}`")
+                    }
+                }
+                .Other(_) => {}
+                .Int { .. } | .Str(_) | .EnumRaw { .. } => {
+                    push_finding(mut ctx, .Error, fpath, c.line, c.name, "const", "constant kind mismatch: C defines float `${raw_f}`")
+                }
+            }
+            .Str(raw_s) => match c.value {
+                .Str(got_s) => {
+                    if raw_s != got_s {
+                        push_finding(mut ctx, .Error, fpath, c.line, c.name, "const", "string constant mismatch: C defines `\"${escape_blood_string(raw_s)}\"`, Blood has `\"${escape_blood_string(got_s)}\"`")
+                    }
+                }
+                .Other(_) => {}
+                .Int { .. } | .Float(_) | .EnumRaw { .. } => {
+                    push_finding(mut ctx, .Error, fpath, c.line, c.name, "const", "constant kind mismatch: C defines string literal")
+                }
+            }
+        }
+        return
+    }
+
+    if ctx.c_idx.enum_consts_by_name.lookup(c.name) is .Some(pair) {
+        ctx.constants_checked += 1
+        let .Some(ed) = unit.get_decl_view(pair.0) else { return }
+        let .Enum(e) = ed.kind else { return }
+        let ec = e.constants[pair.1]
+        let (neg, mag) = match c.value {
+            .Int { neg, mag } => (neg, mag)
+            .EnumRaw { ty_name, val_neg, val_mag } => {
+                if !enum_decl_matches_blood_name(ctx, pair.0.index(), ty_name) {
+                    push_finding(mut ctx, .Warning, fpath, c.line, c.name, "const", "enum constant wrapped in `${ty_name}`, which does not match C enum name")
+                }
+                (val_neg, val_mag)
+            }
+            .Float(_) | .Str(_) => {
+                push_finding(mut ctx, .Error, fpath, c.line, c.name, "const", "enum constant `${c.name}` cannot hold float or string literal")
+                return
+            }
+            .Other(_) => return
+        }
+        let matches = if ec.is_unsigned {
+            int_matches_c_unsigned(neg, mag, ec.unsigned_val)
+        } else {
+            int_matches_c_signed(neg, mag, ec.signed_val)
+        }
+        if !matches {
+            let exp_str = if ec.is_unsigned { "${ec.unsigned_val}" } else { "${ec.signed_val}" }
+            let got_str = if neg { "-${mag}" } else { "${mag}" }
+            push_finding(mut ctx, .Error, fpath, c.line, c.name, "const", "enum constant mismatch: C defines `${exp_str}`, Blood has `${got_str}`")
+        }
+    }
+}
+
+/// Audits one or more parsed Blood source files against a C `TranslationUnit`.
+pub fn audit_blood_files(
+    unit: bindgen.ir.TranslationUnit,
+    files: Vec<BloodParsedFile>,
+    config: AuditConfig,
+) -> AuditReport {
+    let blood_structs = Map.new<str, BloodStructRef>()
+    let blood_aliases = Map.new<str, BloodAliasRef>()
+    for fi in 0..files.len() {
+        let f = files[fi]
+        for si in 0..f.structs.len() {
+            let sname = f.structs[si].name
+            if !blood_structs.contains(sname) {
+                blood_structs.insert(sname.clone(), BloodStructRef { file_idx: fi, struct_idx: si })
+            }
+        }
+        for ai in 0..f.type_aliases.len() {
+            let aname = f.type_aliases[ai].name
+            if !blood_aliases.contains(aname) {
+                blood_aliases.insert(aname.clone(), BloodAliasRef { file_idx: fi, alias_idx: ai })
+            }
+        }
+    }
+
+    let ctx = AuditCtx {
+        c_idx: build_c_header_index(unit),
+        blood_structs,
+        blood_aliases,
+        findings: [],
+        structs_checked: 0,
+        functions_checked: 0,
+        constants_checked: 0,
+    }
+
+    for fi in 0..files.len() {
+        for si in 0..files[fi].structs.len() {
+            check_blood_struct(mut ctx, unit, files, fi, files[fi].structs[si])
+        }
+        for sv_i in 0..files[fi].services.len() {
+            let svc = files[fi].services[sv_i]
+            for mi in 0..svc.methods.len() {
+                check_service_fn(mut ctx, unit, files, fi, svc.methods[mi], config)
+            }
+        }
+        for ci in 0..files[fi].consts.len() {
+            check_const_decl(mut ctx, unit, files, fi, files[fi].consts[ci])
+        }
+    }
+
+    let err_cnt: u64 = 0
+    let warn_cnt: u64 = 0
+    for f in ctx.findings {
+        match f.severity {
+            .Error => err_cnt += 1
+            .Warning => warn_cnt += 1
+        }
+    }
+
+    AuditReport {
+        files_checked: files.len(),
+        structs_checked: ctx.structs_checked,
+        functions_checked: ctx.functions_checked,
+        constants_checked: ctx.constants_checked,
+        error_count: err_cnt,
+        warning_count: warn_cnt,
+        findings: ctx.findings,
+    }
+}
+
+/// Formats `report` as compiler-style diagnostic lines plus a concise summary.
+pub fn render_audit_text(header_path: str, report: AuditReport) -> str {
+    let out = std.text.Builder.with_capacity(512)
+    for f in report.findings {
+        let sev = match f.severity {
+            .Error => "error"
+            .Warning => "warning"
+        }
+        out.push_str("${f.file}:${f.line}: [${sev}] ${f.symbol} (${f.category}): ${f.message}\n")
+    }
+    let status = if report.error_count == 0 { "ok" } else { "FAILED" }
+    out.push_str(
+        "blood-bindgen check (${status}): header=${header_path} files=${report.files_checked} structs=${report.structs_checked} functions=${report.functions_checked} constants=${report.constants_checked} errors=${report.error_count} warnings=${report.warning_count}\n",
+    )
+    out.finish()
+}
+
+priv fn json_esc(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    for c in s.chars() {
+        if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 32u32 || c == 127u32 {
+            out.push_str("\\u")
+            out.push_str(std.text.fmt_hex_u64(c.to_u64(), 4))
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.finish()
+}
+
+/// Formats `report` as machine-readable JSON for CI and editor integrations.
+pub fn render_audit_json(header_path: str, report: AuditReport) -> str {
+    let out = std.text.Builder.with_capacity(512)
+    let ok_str = if report.error_count == 0 { "true" } else { "false" }
+    out.push_str("{\"ok\":${ok_str},\"header\":\"${json_esc(header_path)}\",\"files_checked\":${report.files_checked},\"structs_checked\":${report.structs_checked},\"functions_checked\":${report.functions_checked},\"constants_checked\":${report.constants_checked},\"errors\":${report.error_count},\"warnings\":${report.warning_count},\"findings\":[")
+    for i in 0..report.findings.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        let f = report.findings[i]
+        let sev = match f.severity {
+            .Error => "error"
+            .Warning => "warning"
+        }
+        out.push_str(
+            "{\"severity\":\"${sev}\",\"file\":\"${json_esc(f.file)}\",\"line\":${f.line},\"symbol\":\"${json_esc(f.symbol)}\",\"category\":\"${json_esc(f.category)}\",\"message\":\"${json_esc(f.message)}\"}",
+        )
+    }
+    out.push_str("]}\n")
+    out.finish()
+}

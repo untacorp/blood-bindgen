@@ -547,3 +547,181 @@ test "end-to-end --verify-roundtrip executes macro probes, enums, structs, union
         assert !emitted.contains("ABI_KIND_ONE_2")
     }
 }
+
+test "check subcommand audits multi-file C bindings, extern C++ headers, strict warnings, and ABI errors" {
+    provide {
+        bindgen.clang.Libclang,
+        std.mem.Arena,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.SystemStdio,
+    } {
+        let dir = std.test.TempDir.with_prefix("blood_bindgen_m5_check")?
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let c_hdr = std.path.join(dir.path(), "widget.h")
+        let c_hdr_src = "#include <stdint.h>\n#define WIDGET_MAX 128\nstruct WHandle;\ntypedef enum {\n    W_OK = 0,\n    W_BAD = -1\n} WCode;\ntypedef struct {\n    int32_t kind;\n    const char *name;\n} WSpec;\ntypedef union {\n    uint32_t u;\n    float f;\n} WBits;\nWCode w_apply(struct WHandle *h, WSpec spec, uint8_t *buf, const int32_t *vals);\n"
+        std.sys.write_text(c_hdr, c_hdr_src)?
+
+        let types_blood = std.path.join(dir.path(), "types.blood")
+        let api_blood = std.path.join(dir.path(), "api.blood")
+        std.sys.write_text(
+            types_blood,
+            "namespace wdemo\n@repr(transparent) @derive(Copy)\npub struct WHandle { priv raw: u64 }\n@repr(transparent) @derive(Copy, Eq, Show)\npub struct WCode { pub raw: i32 }\npub const W_OK: WCode = WCode { raw: 0 }\npub const W_BAD: WCode = WCode { raw: -1 }\n@repr(C) @derive(Copy)\npub struct WSpec {\n    pub kind: i32\n    pub name: std.ffi.Ptr<i8>\n}\n@repr(C, union) @derive(Copy)\npub struct WBits {\n    pub u: u32\n    pub f: f32\n}\n",
+        )?
+        std.sys.write_text(
+            api_blood,
+            "namespace wdemo\npub const WIDGET_MAX: i32 = 128\npub extern service WidgetApi {\n    fn apply(h: Option<WHandle>, move spec: WSpec, @ptr mut buf: [u8], @ptr vals: [i32]) -> WCode = \"w_apply\"\n}\n",
+        )?
+
+        let ok_code = run_check_with_args(CheckArgs {
+            header: c_hdr.clone(),
+            bindings: [types_blood.clone(), api_blood.clone()],
+            format: "text",
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            pkg_config: [],
+            allow_prefix: [],
+            target: .None,
+            no_macros: false,
+            no_macro_probe: false,
+            include_system: false,
+            allow_missing_symbols: false,
+            strict: true,
+            quiet: true,
+        })
+        assert ok_code == 0u8
+
+        // Warning-only file (extra @repr(C) struct not present in C header)
+        let warn_blood = std.path.join(dir.path(), "warn_only.blood")
+        std.sys.write_text(
+            warn_blood,
+            "namespace wdemo\n@repr(C)\npub struct ExtraHandWritten {\n    pub x: i32\n}\n",
+        )?
+        let warn_ok = run_check_with_args(CheckArgs {
+            header: c_hdr.clone(),
+            bindings: [warn_blood.clone()],
+            format: "text",
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            pkg_config: [],
+            allow_prefix: [],
+            target: .None,
+            no_macros: false,
+            no_macro_probe: false,
+            include_system: false,
+            allow_missing_symbols: false,
+            strict: false,
+            quiet: true,
+        })
+        assert warn_ok == 0u8
+
+        let warn_strict = run_check_with_args(CheckArgs {
+            header: c_hdr.clone(),
+            bindings: [warn_blood],
+            format: "text",
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            pkg_config: [],
+            allow_prefix: [],
+            target: .None,
+            no_macros: false,
+            no_macro_probe: false,
+            include_system: false,
+            allow_missing_symbols: false,
+            strict: true,
+            quiet: true,
+        })
+        assert warn_strict == 2u8
+
+        // Broken FFI file fails in both text and json modes
+        let bad_blood = std.path.join(dir.path(), "bad.blood")
+        std.sys.write_text(
+            bad_blood,
+            "namespace wdemo\n@repr(C)\npub struct WSpec {\n    pub kind: i32\n    pub name: Option<std.ffi.Ptr<i8>>\n}\npub extern service BadWidget {\n    fn apply(h: Option<WHandle>, spec: WSpec, buf: [u8], vals: [i32]) -> WCode = \"w_apply\"\n}\n",
+        )?
+        let fail_code = run_check_with_args(CheckArgs {
+            header: c_hdr.clone(),
+            bindings: [bad_blood.clone()],
+            format: "text",
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            pkg_config: [],
+            allow_prefix: [],
+            target: .None,
+            no_macros: false,
+            no_macro_probe: false,
+            include_system: false,
+            allow_missing_symbols: false,
+            strict: false,
+            quiet: true,
+        })
+        assert fail_code == 1u8
+
+        let fail_json = run_check_with_args(CheckArgs {
+            header: c_hdr,
+            bindings: [bad_blood],
+            format: "json",
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            pkg_config: [],
+            allow_prefix: [],
+            target: .None,
+            no_macros: false,
+            no_macro_probe: false,
+            include_system: false,
+            allow_missing_symbols: false,
+            strict: false,
+            quiet: true,
+        })
+        assert fail_json == 1u8
+
+        // C++ header with extern "C" block auto-detected by extension
+        let cpp_hdr = std.path.join(dir.path(), "cpp_api.hpp")
+        std.sys.write_text(
+            cpp_hdr,
+            "#include <stdint.h>\nnamespace hidden { int32_t cpp_only(int32_t v); }\nextern \"C\" {\ntypedef struct { uint32_t x; uint32_t y; } CppPair;\nint32_t cpp_pair_sum(CppPair p);\n}\n",
+        )?
+        let cpp_blood = std.path.join(dir.path(), "cpp_bindings.blood")
+        std.sys.write_text(
+            cpp_blood,
+            "namespace wdemo\n@repr(C) @derive(Copy)\npub struct CppPair {\n    pub x: u32\n    pub y: u32\n}\npub extern service CppApi {\n    fn pair_sum(move p: CppPair) -> i32 = \"cpp_pair_sum\"\n}\n",
+        )?
+        let cpp_ok = run_check_with_args(CheckArgs {
+            header: cpp_hdr,
+            bindings: [cpp_blood],
+            format: "text",
+            include_dir: [],
+            isystem: [],
+            define: [],
+            c_std: "gnu11",
+            clang_arg: [],
+            pkg_config: [],
+            allow_prefix: [],
+            target: .None,
+            no_macros: false,
+            no_macro_probe: false,
+            include_system: false,
+            allow_missing_symbols: false,
+            strict: true,
+            quiet: true,
+        })
+        assert cpp_ok == 0u8
+    }
+}

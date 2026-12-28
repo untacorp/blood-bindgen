@@ -10,6 +10,7 @@ priv const CX_CURSOR_ENUM_CONSTANT_DECL: i32 = 7
 priv const CX_CURSOR_FUNCTION_DECL: i32 = 8
 priv const CX_CURSOR_VAR_DECL: i32 = 9
 priv const CX_CURSOR_TYPEDEF_DECL: i32 = 20
+priv const CX_CURSOR_LINKAGE_SPEC: i32 = 23
 priv const CX_CURSOR_PACKED_ATTR: i32 = 408
 priv const CX_CURSOR_MACRO_DEFINITION: i32 = 501
 
@@ -531,6 +532,22 @@ priv fn translate_top_decl(
     }
     if c.kind == CX_CURSOR_MACRO_DEFINITION {
         return translate_macro_definition(c, is_top_level, mut ctx)
+    }
+    if c.kind == CX_CURSOR_LINKAGE_SPEC {
+        if Libclang.linkage_is_c(ctx.tu_raw, c) == 0 {
+            return .None
+        }
+        let children = CursorList.collect_children(c)?
+        defer children.close()
+        for i in 0..children.len() {
+            let ch = children.get(i)
+            let origin = cursor_origin(ch, mut ctx)
+            if !is_origin_allowed(origin, mut ctx) {
+                continue
+            }
+            let _ = translate_top_decl(ch, is_top_level, mut ctx)?
+        }
+        return .None
     }
     .None
 }

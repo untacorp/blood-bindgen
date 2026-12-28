@@ -1,0 +1,1150 @@
+/// Pure lexer and FFI declaration parser for Blood `v0.0.25` source files (`caps: []`).
+namespace bindgen.codegen
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BloodTypeId {
+    priv idx: u32
+}
+
+pub fn BloodTypeId.index(id: BloodTypeId) -> u64 {
+    id.idx.to_u64()
+}
+
+pub enum BloodTypeNode {
+    Named { path: str, args: Vec<BloodTypeId> }
+    Tuple(Vec<BloodTypeId>)
+    Slice { elem: BloodTypeId }
+    FixedArray { elem: BloodTypeId, len: Option<u64> }
+    FnPtr { params: Vec<BloodFnTypeParam>, ret: Option<BloodTypeId> }
+    Unknown(str)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BloodParamPassing {
+    Borrow
+    Move
+    Mut
+    PtrBorrow
+    PtrMut
+}
+
+@derive(Copy)
+pub struct BloodFnTypeParam {
+    pub passing: BloodParamPassing
+    pub ty: BloodTypeId
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BloodReprKind {
+    None
+    C
+    CUnion
+    Transparent
+}
+
+pub struct BloodFieldDecl {
+    pub is_pub: bool
+    pub name: str
+    pub raw_name: str
+    pub ty: BloodTypeId
+    pub line: u64
+}
+
+pub struct BloodStructDecl {
+    pub name: str
+    pub repr: BloodReprKind
+    pub explicit_align: Option<u64>
+    pub fields: Vec<BloodFieldDecl>
+    pub line: u64
+}
+
+pub struct BloodServiceParam {
+    pub name: str
+    pub passing: BloodParamPassing
+    pub ty: BloodTypeId
+    pub line: u64
+}
+
+pub struct BloodServiceFn {
+    pub blood_name: str
+    pub c_symbol: str
+    pub params: Vec<BloodServiceParam>
+    pub ret_ty: Option<BloodTypeId>
+    pub line: u64
+}
+
+pub struct BloodServiceDecl {
+    pub name: str
+    pub methods: Vec<BloodServiceFn>
+    pub line: u64
+}
+
+pub struct BloodTypeAliasDecl {
+    pub name: str
+    pub target: BloodTypeId
+    pub line: u64
+}
+
+pub enum BloodConstValue {
+    Int { neg: bool, mag: u64 }
+    Float(str)
+    Str(str)
+    EnumRaw { ty_name: str, val_neg: bool, val_mag: u64 }
+    Other(str)
+}
+
+pub struct BloodConstDecl {
+    pub name: str
+    pub raw_name: str
+    pub ty: BloodTypeId
+    pub value: BloodConstValue
+    pub line: u64
+}
+
+pub struct BloodParsedFile {
+    pub file_path: str
+    pub types: Vec<BloodTypeNode>
+    pub structs: Vec<BloodStructDecl>
+    pub services: Vec<BloodServiceDecl>
+    pub type_aliases: Vec<BloodTypeAliasDecl>
+    pub consts: Vec<BloodConstDecl>
+    pub parse_warnings: Vec<str>
+}
+
+pub fn BloodParsedFile.get_type_view(f: BloodParsedFile, id: BloodTypeId) -> Option<view BloodTypeNode> {
+    f.types.get_view(id.index())
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TokKind {
+    Ident
+    RawIdent
+    Number
+    Str
+    Char
+    Arrow
+    Punct
+    Eof
+}
+
+priv struct BloodToken {
+    kind: TokKind
+    text: str
+    ident_un_escaped: str
+    line: u64
+}
+
+priv fn is_lex_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_lex_ident_cont(b: u8) -> bool {
+    is_lex_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn unescape_blood_str(raw: str) -> str {
+    let out = std.text.Builder.with_capacity(raw.len())
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < n {
+            let nxt = raw.byte(i + 1)
+            if nxt == 'n' {
+                out.push_byte('\n')
+                i += 2
+            } else if nxt == 'r' {
+                out.push_byte('\r')
+                i += 2
+            } else if nxt == 't' {
+                out.push_byte('\t')
+                i += 2
+            } else if nxt == '\\' {
+                out.push_byte('\\')
+                i += 2
+            } else if nxt == '"' {
+                out.push_byte('"')
+                i += 2
+            } else if nxt == '0' {
+                out.push_byte('\0')
+                i += 2
+            } else if nxt == 'x' && i + 3 < n {
+                let d1 = hex_digit_val(raw.byte(i + 2))
+                let d2 = hex_digit_val(raw.byte(i + 3))
+                if d1 is .Some(v1) && d2 is .Some(v2) {
+                    let byte_v = (v1 * 16 + v2).to_u8()
+                    if byte_v < 128u8 {
+                        out.push_byte(byte_v)
+                    }
+                    i += 4
+                } else {
+                    out.push_byte('\\')
+                    i += 1
+                }
+            } else {
+                if nxt < 128u8 {
+                    out.push_byte(nxt)
+                }
+                i += 2
+            }
+        } else {
+            let dec = std.text.decode_char(raw, i)
+            let _ = out.push_scalar(dec.c)
+            i += dec.len
+        }
+    }
+    out.finish()
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u64())
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(10 + (b - 'a').to_u64())
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(10 + (b - 'A').to_u64())
+    }
+    .None
+}
+
+priv fn tokenize_blood(source: str) -> Vec<BloodToken> {
+    let toks: Vec<BloodToken> = []
+    let i: u64 = 0
+    let n = source.len()
+    let line: u64 = 1
+
+    while i < n {
+        let b = source.byte(i)
+        if b == '\n' {
+            line += 1
+            i += 1
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < n {
+            let b1 = source.byte(i + 1)
+            if b1 == '/' {
+                i += 2
+                while i < n && source.byte(i) != '\n' {
+                    i += 1
+                }
+                continue
+            }
+            if b1 == '*' {
+                i += 2
+                while i + 1 < n && !(source.byte(i) == '*' && source.byte(i + 1) == '/') {
+                    if source.byte(i) == '\n' {
+                        line += 1
+                    }
+                    i += 1
+                }
+                i = if i + 1 < n { i + 2 } else { n }
+                continue
+            }
+        }
+
+        if (b == 'r' || b == 'c') && i + 1 < n && source.byte(i + 1) == '"' {
+            let is_raw = b == 'r'
+            let str_line = line
+            i += 2
+            let start = i
+            while i < n {
+                let sb = source.byte(i)
+                if !is_raw && sb == '\\' && i + 1 < n {
+                    if source.byte(i + 1) == '\n' {
+                        line += 1
+                    }
+                    i += 2
+                    continue
+                }
+                if sb == '"' {
+                    break
+                }
+                if sb == '\n' {
+                    line += 1
+                }
+                i += 1
+            }
+            let inner = source[start..i]
+            if i < n {
+                i += 1
+            }
+            let decoded = if is_raw { inner.clone() } else { unescape_blood_str(inner) }
+            toks.push(BloodToken { kind: .Str, text: decoded, ident_un_escaped: "", line: str_line })
+            continue
+        }
+
+        if b == 'r' && i + 2 < n && source.byte(i + 1) == '#' && is_lex_ident_start(source.byte(i + 2)) {
+            let start = i
+            i += 2
+            let id_start = i
+            while i < n && is_lex_ident_cont(source.byte(i)) {
+                i += 1
+            }
+            toks.push(BloodToken {
+                kind: .RawIdent,
+                text: source[start..i].clone(),
+                ident_un_escaped: source[id_start..i].clone(),
+                line,
+            })
+            continue
+        }
+
+        if b == '"' {
+            let str_line = line
+            i += 1
+            let start = i
+            while i < n {
+                let sb = source.byte(i)
+                if sb == '\\' && i + 1 < n {
+                    if source.byte(i + 1) == '\n' {
+                        line += 1
+                    }
+                    i += 2
+                    continue
+                }
+                if sb == '"' {
+                    break
+                }
+                if sb == '\n' {
+                    line += 1
+                }
+                i += 1
+            }
+            let decoded = unescape_blood_str(source[start..i])
+            if i < n {
+                i += 1
+            }
+            toks.push(BloodToken { kind: .Str, text: decoded, ident_un_escaped: "", line: str_line })
+            continue
+        }
+
+        if b == '\'' {
+            let ch_line = line
+            let start = i
+            i += 1
+            while i < n {
+                let cb = source.byte(i)
+                if cb == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                i += 1
+                if cb == '\'' || cb == '\n' {
+                    break
+                }
+            }
+            toks.push(BloodToken { kind: .Char, text: source[start..i].clone(), ident_un_escaped: "", line: ch_line })
+            continue
+        }
+
+        if is_lex_ident_start(b) {
+            let start = i
+            while i < n && is_lex_ident_cont(source.byte(i)) {
+                i += 1
+            }
+            let id = source[start..i]
+            toks.push(BloodToken { kind: .Ident, text: id.clone(), ident_un_escaped: id.clone(), line })
+            continue
+        }
+
+        if b >= '0' && b <= '9' {
+            let start = i
+            while i < n {
+                let nb = source.byte(i)
+                let ok_num = (nb >= '0' && nb <= '9')
+                    || (nb >= 'a' && nb <= 'z')
+                    || (nb >= 'A' && nb <= 'Z')
+                    || nb == '_'
+                    || (nb == '.' && i + 1 < n && source.byte(i + 1) != '.')
+                    || ((nb == '+' || nb == '-') && i > start && (source.byte(i - 1) == 'e' || source.byte(i - 1) == 'E'))
+                if !ok_num {
+                    break
+                }
+                i += 1
+            }
+            toks.push(BloodToken { kind: .Number, text: source[start..i].clone(), ident_un_escaped: "", line })
+            continue
+        }
+
+        if b == '-' && i + 1 < n && source.byte(i + 1) == '>' {
+            toks.push(BloodToken { kind: .Arrow, text: "->", ident_un_escaped: "", line })
+            i += 2
+            continue
+        }
+
+        let ch_str = source[i..i + 1]
+        toks.push(BloodToken { kind: .Punct, text: ch_str.clone(), ident_un_escaped: "", line })
+        i += 1
+    }
+
+    toks.push(BloodToken { kind: .Eof, text: "", ident_un_escaped: "", line })
+    toks
+}
+
+priv struct BloodParser {
+    file_path: str
+    toks: Vec<BloodToken>
+    pos: u64
+    types: Vec<BloodTypeNode>
+    warnings: Vec<str>
+}
+
+priv fn BloodParser.peek(p: BloodParser) -> view BloodToken {
+    let idx = if p.pos < p.toks.len() { p.pos } else { p.toks.len() - 1 }
+    p.toks[idx]
+}
+
+priv fn BloodParser.peek_at(p: BloodParser, offset: u64) -> view BloodToken {
+    let idx = p.pos + offset
+    if idx < p.toks.len() {
+        p.toks[idx]
+    } else {
+        p.toks[p.toks.len() - 1]
+    }
+}
+
+priv fn BloodParser.advance(mut p: BloodParser) -> BloodToken {
+    let idx = if p.pos < p.toks.len() { p.pos } else { p.toks.len() - 1 }
+    let tv = p.toks[idx]
+    let out = BloodToken {
+        kind: tv.kind,
+        text: tv.text.clone(),
+        ident_un_escaped: tv.ident_un_escaped.clone(),
+        line: tv.line,
+    }
+    if p.pos + 1 < p.toks.len() {
+        p.pos += 1
+    }
+    out
+}
+
+priv fn BloodParser.is_eof(p: BloodParser) -> bool {
+    p.peek().kind is .Eof
+}
+
+priv fn BloodParser.is_punct(p: BloodParser, txt: str) -> bool {
+    let t = p.peek()
+    (t.kind is .Punct) && t.text == txt
+}
+
+priv fn BloodParser.is_kw(p: BloodParser, kw: str) -> bool {
+    let t = p.peek()
+    (t.kind is .Ident) && t.text == kw
+}
+
+priv fn BloodParser.add_type(mut p: BloodParser, move node: BloodTypeNode) -> BloodTypeId {
+    let id = BloodTypeId { idx: p.types.len().to_u32() }
+    p.types.push(move node)
+    id
+}
+
+priv fn BloodParser.skip_balanced(mut p: BloodParser, open: str, close: str) {
+    if !p.is_punct(open) {
+        return
+    }
+    let _ = p.advance()
+    let depth: u64 = 1
+    while !p.is_eof() && depth > 0 {
+        if p.is_punct(open) {
+            depth += 1
+        } else if p.is_punct(close) {
+            depth -= 1
+        }
+        let _ = p.advance()
+    }
+}
+
+priv fn BloodParser.skip_attribute(mut p: BloodParser) {
+    // Skip `@` [`ident` (`.` `ident`)*] [`(...)` | `[...]`]
+    if !p.is_punct("@") {
+        return
+    }
+    let _ = p.advance()
+    while p.peek().kind is .Ident {
+        let _ = p.advance()
+        if p.is_punct(".") {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    if p.is_punct("(") {
+        p.skip_balanced("(", ")")
+    }
+}
+
+@derive(Copy)
+priv struct PendingAttrs {
+    repr: BloodReprKind
+    explicit_align: Option<u64>
+}
+
+priv fn BloodParser.parse_attrs(mut p: BloodParser) -> PendingAttrs {
+    let repr = BloodReprKind.None
+    let explicit_align: Option<u64> = .None
+    while p.is_punct("@") {
+        let _ = p.advance()
+        if p.is_kw("repr") {
+            let _ = p.advance()
+            if p.is_punct("(") {
+                let _ = p.advance()
+                let has_c = false
+                let has_union = false
+                let has_trans = false
+                let depth: u64 = 1
+                while !p.is_eof() && depth > 0 {
+                    if p.is_punct("(") {
+                        depth += 1
+                    } else if p.is_punct(")") {
+                        depth -= 1
+                        if depth == 0 {
+                            let _ = p.advance()
+                            break
+                        }
+                    } else if p.is_kw("C") {
+                        has_c = true
+                    } else if p.is_kw("union") {
+                        has_union = true
+                    } else if p.is_kw("transparent") {
+                        has_trans = true
+                    }
+                    let _ = p.advance()
+                }
+                if has_trans {
+                    repr = .Transparent
+                } else if has_c && has_union {
+                    repr = .CUnion
+                } else if has_c {
+                    repr = .C
+                }
+            }
+        } else if p.is_kw("align") {
+            let _ = p.advance()
+            if p.is_punct("(") {
+                let _ = p.advance()
+                if p.peek().kind is .Number {
+                    let ntok = p.advance()
+                    if parse_blood_int_literal(ntok.text) is .Some(av) {
+                        explicit_align = .Some(av)
+                    }
+                }
+                while !p.is_eof() && !p.is_punct(")") {
+                    let _ = p.advance()
+                }
+                if p.is_punct(")") {
+                    let _ = p.advance()
+                }
+            }
+        } else {
+            while p.peek().kind is .Ident {
+                let _ = p.advance()
+                if p.is_punct(".") {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            if p.is_punct("(") {
+                p.skip_balanced("(", ")")
+            }
+        }
+    }
+    PendingAttrs { repr, explicit_align }
+}
+
+priv fn BloodParser.parse_type(mut p: BloodParser) -> BloodTypeId {
+    if p.is_punct("(") {
+        let _ = p.advance()
+        let elems: Vec<BloodTypeId> = []
+        while !p.is_eof() && !p.is_punct(")") {
+            elems.push(p.parse_type())
+            if p.is_punct(",") {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+        if p.is_punct(")") {
+            let _ = p.advance()
+        }
+        return p.add_type(.Tuple(elems))
+    }
+
+    if p.is_punct("[") {
+        let _ = p.advance()
+        let elem = p.parse_type()
+        if p.is_punct(";") {
+            let _ = p.advance()
+            let len_opt: Option<u64> = .None
+            if p.peek().kind is .Number {
+                let nt = p.advance()
+                len_opt = parse_blood_int_literal(nt.text)
+            }
+            while !p.is_eof() && !p.is_punct("]") {
+                let _ = p.advance()
+            }
+            if p.is_punct("]") {
+                let _ = p.advance()
+            }
+            return p.add_type(.FixedArray { elem, len: len_opt })
+        }
+        if p.is_punct("]") {
+            let _ = p.advance()
+        }
+        return p.add_type(.Slice { elem })
+    }
+
+    if p.is_kw("fn") {
+        let _ = p.advance()
+        let params: Vec<BloodFnTypeParam> = []
+        if p.is_punct("(") {
+            let _ = p.advance()
+            while !p.is_eof() && !p.is_punct(")") {
+                let passing = BloodParamPassing.Borrow
+                if p.is_kw("move") {
+                    let _ = p.advance()
+                    passing = .Move
+                } else if p.is_kw("mut") {
+                    let _ = p.advance()
+                    passing = .Mut
+                }
+                let pty = p.parse_type()
+                params.push(BloodFnTypeParam { passing, ty: pty })
+                if p.is_punct(",") {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            if p.is_punct(")") {
+                let _ = p.advance()
+            }
+        }
+        let ret_ty: Option<BloodTypeId> = .None
+        if p.peek().kind is .Arrow {
+            let _ = p.advance()
+            ret_ty = .Some(p.parse_type())
+        }
+        return p.add_type(.FnPtr { params, ret: ret_ty })
+    }
+
+    if p.peek().kind is .Ident | .RawIdent {
+        let path = std.text.Builder.with_capacity(24)
+        let first = p.advance()
+        path.push_str(first.text)
+        while p.is_punct(".") {
+            let _ = p.advance()
+            if p.peek().kind is .Ident | .RawIdent {
+                path.push_byte('.')
+                path.push_str(p.advance().text)
+            } else {
+                break
+            }
+        }
+        let args: Vec<BloodTypeId> = []
+        if p.is_punct("<") {
+            let _ = p.advance()
+            while !p.is_eof() && !p.is_punct(">") {
+                args.push(p.parse_type())
+                if p.is_punct(",") {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            if p.is_punct(">") {
+                let _ = p.advance()
+            }
+        }
+        let path_str = path.finish()
+        // Consume optional refinement predicate (`where ...`) gently.
+        if p.is_kw("where") {
+            let _ = p.advance()
+            while !p.is_eof() && !p.is_punct(",") && !p.is_punct(")") && !p.is_punct("}") && !p.is_punct("=") && !p.is_punct(">") {
+                let _ = p.advance()
+            }
+        }
+        return p.add_type(.Named { path: path_str, args })
+    }
+
+    let bad = p.advance()
+    p.add_type(.Unknown(bad.text))
+}
+
+priv fn parse_blood_int_literal(raw: str) -> Option<u64> {
+    if raw.len() == 0 {
+        return .None
+    }
+    // Strip optional typed suffix like `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`
+    let end = raw.len()
+    for i in 1..raw.len() {
+        let b = raw.byte(i)
+        if b == 'u' || b == 'i' {
+            end = i
+            break
+        }
+    }
+    let body = raw[0..end]
+    if body.contains(".") {
+        return .None
+    }
+    let base: u64 = 10
+    let start: u64 = 0
+    if body.len() >= 2 && body.byte(0) == '0' {
+        let b1 = body.byte(1)
+        if b1 == 'x' || b1 == 'X' {
+            base = 16
+            start = 2
+        } else if b1 == 'b' || b1 == 'B' {
+            base = 2
+            start = 2
+        } else if b1 == 'o' || b1 == 'O' {
+            base = 8
+            start = 2
+        }
+    }
+    if start >= body.len() {
+        return .None
+    }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    for i in start..body.len() {
+        let b = body.byte(i)
+        if b == '_' {
+            continue
+        }
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if base == 16 && b >= 'a' && b <= 'f' {
+            10 + (b - 'a').to_u64()
+        } else if base == 16 && b >= 'A' && b <= 'F' {
+            10 + (b - 'A').to_u64()
+        } else {
+            return .None
+        }
+        if d >= base || acc > (std.u64.MAX - d) / base {
+            return .None
+        }
+        acc = acc * base + d
+        digits += 1
+    }
+    if digits == 0 { .None } else { .Some(acc) }
+}
+
+priv fn BloodParser.parse_const_expr(mut p: BloodParser, decl_line: u64) -> BloodConstValue {
+    if p.peek().kind is .Str {
+        return .Str(p.advance().text)
+    }
+    let neg = false
+    if p.is_punct("-") {
+        neg = true
+        let _ = p.advance()
+    }
+    if p.peek().kind is .Number {
+        let num_tok = p.advance()
+        if !p.is_punct("+") && !p.is_punct("-") && !p.is_punct("*") && !p.is_punct("/") && !p.is_punct("|") && !p.is_punct("<<") && !p.is_punct(">>") {
+            if num_tok.text.contains(".") || num_tok.text.contains("e") || num_tok.text.contains("E") {
+                let s = if neg { "-${num_tok.text}" } else { num_tok.text }
+                return .Float(s)
+            }
+            if parse_blood_int_literal(num_tok.text) is .Some(mag) {
+                return .Int { neg, mag }
+            }
+        }
+        // Fallback: consume remaining tokens on same line
+        while !p.is_eof() && p.peek().line == decl_line && !p.is_punct(";") {
+            let _ = p.advance()
+        }
+        return .Other(num_tok.text)
+    }
+    if (p.peek().kind is .Ident) && (p.peek_at(1).kind is .Punct) && p.peek_at(1).text == "{" {
+        let ty_name = p.advance().text
+        let _ = p.advance() // {
+        let val_neg = false
+        let val_mag: Option<u64> = .None
+        if (p.peek().kind is .Ident) && (p.peek_at(1).kind is .Punct) && p.peek_at(1).text == ":" {
+            let _ = p.advance() // field name e.g. `raw`
+            let _ = p.advance() // :
+            if p.is_punct("-") {
+                val_neg = true
+                let _ = p.advance()
+            }
+            if p.peek().kind is .Number {
+                val_mag = parse_blood_int_literal(p.advance().text)
+            }
+        }
+        while !p.is_eof() && !p.is_punct("}") {
+            let _ = p.advance()
+        }
+        if p.is_punct("}") {
+            let _ = p.advance()
+        }
+        if val_mag is .Some(vm) {
+            return .EnumRaw { ty_name, val_neg, val_mag: vm }
+        }
+        return .Other(ty_name)
+    }
+
+    let fallback = p.peek().text.clone()
+    while !p.is_eof() && p.peek().line == decl_line && !p.is_punct(";") {
+        let _ = p.advance()
+    }
+    .Other(fallback)
+}
+
+priv fn BloodParser.parse_struct_decl(
+    mut p: BloodParser,
+    attrs: PendingAttrs,
+    line: u64,
+) -> BloodStructDecl {
+    let _ = p.advance() // `struct`
+    let name = if p.peek().kind is .Ident | .RawIdent {
+        p.advance().ident_un_escaped
+    } else {
+        "_anon_struct_${line}"
+    }
+    if p.is_punct("<") {
+        p.skip_balanced("<", ">")
+    }
+    if p.is_kw("where") {
+        while !p.is_eof() && !p.is_punct("{") && !p.is_punct(";") {
+            let _ = p.advance()
+        }
+    }
+    let fields: Vec<BloodFieldDecl> = []
+    if p.is_punct("{") {
+        let _ = p.advance()
+        while !p.is_eof() && !p.is_punct("}") {
+            while p.is_punct("@") {
+                p.skip_attribute()
+            }
+            let is_pub = true
+            if p.is_kw("pub") {
+                let _ = p.advance()
+            } else if p.is_kw("priv") {
+                is_pub = false
+                let _ = p.advance()
+            }
+            if p.peek().kind is .Ident | .RawIdent {
+                let ftok = p.advance()
+                if p.is_punct(":") {
+                    let _ = p.advance()
+                    let fty = p.parse_type()
+                    fields.push(BloodFieldDecl {
+                        is_pub,
+                        name: ftok.ident_un_escaped,
+                        raw_name: ftok.text,
+                        ty: fty,
+                        line: ftok.line,
+                    })
+                    if p.is_punct(",") || p.is_punct(";") {
+                        let _ = p.advance()
+                    }
+                    continue
+                }
+            }
+            // Recover by advancing past unknown tokens in struct body.
+            if p.is_punct("{") {
+                p.skip_balanced("{", "}")
+            } else if !p.is_eof() && !p.is_punct("}") {
+                let _ = p.advance()
+            }
+        }
+        if p.is_punct("}") {
+            let _ = p.advance()
+        }
+    } else if p.is_punct(";") {
+        let _ = p.advance()
+    }
+    BloodStructDecl {
+        name,
+        repr: attrs.repr,
+        explicit_align: attrs.explicit_align,
+        fields,
+        line,
+    }
+}
+
+priv fn BloodParser.parse_service_fn(mut p: BloodParser) -> Option<BloodServiceFn> {
+    while p.is_punct("@") {
+        p.skip_attribute()
+    }
+    if p.is_kw("pub") || p.is_kw("priv") {
+        let _ = p.advance()
+    }
+    if !p.is_kw("fn") {
+        return .None
+    }
+    let fn_tok = p.advance()
+    let fn_line = fn_tok.line
+    if !(p.peek().kind is .Ident | .RawIdent) {
+        return .None
+    }
+    let blood_name = p.advance().ident_un_escaped
+    if p.is_punct("<") {
+        p.skip_balanced("<", ">")
+    }
+    let params: Vec<BloodServiceParam> = []
+    if p.is_punct("(") {
+        let _ = p.advance()
+        while !p.is_eof() && !p.is_punct(")") {
+            let is_ptr = false
+            while p.is_punct("@") {
+                let _ = p.advance()
+                if p.is_kw("ptr") {
+                    is_ptr = true
+                }
+                while p.peek().kind is .Ident {
+                    let _ = p.advance()
+                    if p.is_punct(".") {
+                        let _ = p.advance()
+                    } else {
+                        break
+                    }
+                }
+                if p.is_punct("(") {
+                    p.skip_balanced("(", ")")
+                }
+            }
+            let passing = if is_ptr { BloodParamPassing.PtrBorrow } else { BloodParamPassing.Borrow }
+            if p.is_kw("move") {
+                let _ = p.advance()
+                passing = .Move
+            } else if p.is_kw("mut") {
+                let _ = p.advance()
+                passing = if is_ptr { .PtrMut } else { .Mut }
+            }
+            if !(p.peek().kind is .Ident | .RawIdent) {
+                while !p.is_eof() && !p.is_punct(",") && !p.is_punct(")") {
+                    let _ = p.advance()
+                }
+                if p.is_punct(",") {
+                    let _ = p.advance()
+                }
+                continue
+            }
+            let ptok = p.advance()
+            let p_line = ptok.line
+            let p_name = ptok.ident_un_escaped
+            let pty = if p.is_punct(":") {
+                let _ = p.advance()
+                p.parse_type()
+            } else {
+                p.add_type(.Unknown("_"))
+            }
+            params.push(BloodServiceParam { name: p_name, passing, ty: pty, line: p_line })
+            if p.is_punct(",") {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+        if p.is_punct(")") {
+            let _ = p.advance()
+        }
+    }
+
+    let ret_ty: Option<BloodTypeId> = .None
+    if p.peek().kind is .Arrow {
+        let _ = p.advance()
+        ret_ty = .Some(p.parse_type())
+    }
+    while p.is_kw("needs") || p.is_kw("fails") || p.is_kw("requires") || p.is_kw("ensures") {
+        let _ = p.advance()
+        if p.is_punct("{") {
+            p.skip_balanced("{", "}")
+        }
+    }
+    let c_symbol = blood_name.clone()
+    if p.is_punct("=") {
+        let _ = p.advance()
+        if p.peek().kind is .Str {
+            c_symbol = p.advance().text
+        }
+    }
+    if p.is_punct(";") {
+        let _ = p.advance()
+    }
+    .Some(BloodServiceFn {
+        blood_name,
+        c_symbol,
+        params,
+        ret_ty,
+        line: fn_line,
+    })
+}
+
+priv fn BloodParser.parse_extern_service(mut p: BloodParser, line: u64) -> BloodServiceDecl {
+    let _ = p.advance() // `extern`
+    if p.is_kw("service") {
+        let _ = p.advance()
+    }
+    let name = if p.peek().kind is .Ident | .RawIdent {
+        p.advance().ident_un_escaped
+    } else {
+        "_Service_${line}"
+    }
+    let methods: Vec<BloodServiceFn> = []
+    if p.is_punct("{") {
+        let _ = p.advance()
+        while !p.is_eof() && !p.is_punct("}") {
+            if p.parse_service_fn() is .Some(m) {
+                methods.push(move m)
+                continue
+            }
+            if p.is_punct("{") {
+                p.skip_balanced("{", "}")
+            } else if !p.is_eof() && !p.is_punct("}") {
+                let _ = p.advance()
+            }
+        }
+        if p.is_punct("}") {
+            let _ = p.advance()
+        }
+    }
+    BloodServiceDecl { name, methods, line }
+}
+
+priv fn BloodParser.skip_top_item(mut p: BloodParser) {
+    while !p.is_eof() {
+        if p.is_punct("{") {
+            p.skip_balanced("{", "}")
+            return
+        }
+        if p.is_punct(";") {
+            let _ = p.advance()
+            return
+        }
+        let cur = p.peek()
+        if (cur.kind is .Ident) && (
+            cur.text == "pub" || cur.text == "priv" || cur.text == "fn" || cur.text == "struct"
+            || cur.text == "enum" || cur.text == "trait" || cur.text == "impl"
+            || cur.text == "extern" || cur.text == "const" || cur.text == "type"
+            || cur.text == "test" || cur.text == "layer" || cur.text == "namespace"
+        ) {
+            // Do not swallow the next top-level keyword when inside a decl header without `{}`.
+            return
+        }
+        let _ = p.advance()
+    }
+}
+
+/// Parses FFI declarations (`@repr(C)`/`@repr(transparent)` structs, `extern service` signatures,
+/// `type` aliases, and `const` items) from a Blood source file string.
+pub fn parse_blood_ffi_file(file_path: str, source: str) -> BloodParsedFile {
+    let toks = tokenize_blood(source)
+    let p = BloodParser {
+        file_path: file_path.clone(),
+        toks,
+        pos: 0,
+        types: [],
+        warnings: [],
+    }
+
+    let structs: Vec<BloodStructDecl> = []
+    let services: Vec<BloodServiceDecl> = []
+    let type_aliases: Vec<BloodTypeAliasDecl> = []
+    let consts: Vec<BloodConstDecl> = []
+
+    while !p.is_eof() {
+        let attrs = p.parse_attrs()
+        if p.is_eof() {
+            break
+        }
+        if p.is_kw("namespace") {
+            let _ = p.advance()
+            if p.peek().kind is .Ident | .RawIdent {
+                let _ = p.advance()
+                while p.is_punct(".") {
+                    let _ = p.advance()
+                    if p.peek().kind is .Ident | .RawIdent {
+                        let _ = p.advance()
+                    } else {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+        if p.is_kw("pub") || p.is_kw("priv") || p.is_kw("linear") {
+            let _ = p.advance()
+            if p.is_eof() {
+                break
+            }
+        }
+
+        let head = p.peek()
+        let line = head.line
+        if p.is_kw("struct") {
+            structs.push(p.parse_struct_decl(attrs, line))
+        } else if p.is_kw("extern") && (p.peek_at(1).kind is .Ident) && p.peek_at(1).text == "service" {
+            services.push(p.parse_extern_service(line))
+        } else if p.is_kw("const") {
+            let _ = p.advance()
+            if p.peek().kind is .Ident | .RawIdent {
+                let ctok = p.advance()
+                let cty = if p.is_punct(":") {
+                    let _ = p.advance()
+                    p.parse_type()
+                } else {
+                    p.add_type(.Unknown("_"))
+                }
+                let val: BloodConstValue = if p.is_punct("=") {
+                    let _ = p.advance()
+                    p.parse_const_expr(ctok.line)
+                } else {
+                    .Other("")
+                }
+                consts.push(BloodConstDecl {
+                    name: ctok.ident_un_escaped,
+                    raw_name: ctok.text,
+                    ty: cty,
+                    value: val,
+                    line: ctok.line,
+                })
+                if p.is_punct(";") {
+                    let _ = p.advance()
+                }
+            }
+        } else if p.is_kw("type") {
+            let _ = p.advance()
+            if p.peek().kind is .Ident | .RawIdent {
+                let ttok = p.advance()
+                if p.is_punct("<") {
+                    p.skip_balanced("<", ">")
+                }
+                if p.is_punct("=") {
+                    let _ = p.advance()
+                    let target = p.parse_type()
+                    type_aliases.push(BloodTypeAliasDecl {
+                        name: ttok.ident_un_escaped,
+                        target,
+                        line: ttok.line,
+                    })
+                }
+                if p.is_punct(";") {
+                    let _ = p.advance()
+                }
+            }
+        } else {
+            let _ = p.advance()
+            p.skip_top_item()
+        }
+    }
+
+    BloodParsedFile {
+        file_path: file_path.clone(),
+        types: p.types,
+        structs,
+        services,
+        type_aliases,
+        consts,
+        parse_warnings: p.warnings,
+    }
+}
