@@ -1,6 +1,12 @@
 /// Pure C-IR emission planning: coordinates naming, layout validation, and fail-closed ABI policy.
 namespace bindgen.codegen
 
+pub struct ManifestLinkConfig {
+    pub libs: Vec<str> = []
+    pub lib_dirs: Vec<str> = []
+    pub ld_flags: Vec<str> = []
+}
+
 pub struct EmitConfig {
     pub namespace_name: str = "bindings"
     pub service_name: str = "Native"
@@ -9,6 +15,7 @@ pub struct EmitConfig {
     pub opaque_unsupported_structs: bool = false
     pub include_system_decls: bool = false
     pub manifest_symbol_globs: Vec<str> = []
+    pub manifest_link: ManifestLinkConfig = ManifestLinkConfig {}
 }
 
 pub struct ResolvedRecordField {
