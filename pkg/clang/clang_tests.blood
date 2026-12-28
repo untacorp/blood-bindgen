@@ -102,7 +102,7 @@ test "libclang translates structs, unions, enums, typedefs, callbacks, and cycle
                         assert f.params.len() == 3
                     }
                 }
-                .Typedef(_) | .Constant(_) => {}
+                .Typedef(_) | .GlobalVar(_) | .Constant(_) => {}
             }
         }
 
@@ -157,7 +157,7 @@ test "libclang excludes static inline, extracts #define macros, and honors allow
         std.sys.write_text(sub_h, "int sub_api_fn(int x);\n")?
 
         let main_h = std.path.join(dir.path(), "main.h")
-        let src = "#include <sub.h>\n#define GUARD_H\n#define API_OK 0\n#define API_FLAGS 0x10U\n#define API_NEG (-42)\n#define API_VER \"1.2\"\n#define API_FN(x) ((x) + 1)\nstatic inline int helper_inline(int v) { return v + 1; }\nint real_api(int a);\nint unprototyped_fn();\n"
+        let src = "#include <sub.h>\n#define GUARD_H\n#define API_OK 0\n#define API_FLAGS 0x10U\n#define API_NEG (-42)\n#define API_VER \"1.2\"\n#define API_FN(x) ((x) + 1)\nstatic inline int helper_inline(int v) { return v + 1; }\nextern int api_counter;\nextern const int api_ro;\nstatic int hidden_local = 3;\nint real_api(int a);\nint unprototyped_fn();\n"
         std.sys.write_text(main_h, src)?
 
         // `-isystem` marks `sub.h` as a system header; `allow_file_prefixes` must still retain it.
@@ -171,9 +171,12 @@ test "libclang excludes static inline, extracts #define macros, and honors allow
         let unit = translate_header(main_h, opts)?
 
         let saw_sub_fn = false
-        let saw_real = false
-        let saw_inline = false
+        let saw_real_extern = false
+        let saw_inline_linkage = false
         let saw_unproto = false
+        let saw_counter = false
+        let saw_ro = false
+        let saw_hidden = false
         let saw_ok = false
         let saw_flags = false
         let saw_neg = false
@@ -184,9 +187,18 @@ test "libclang excludes static inline, extracts #define macros, and honors allow
             match d.kind {
                 .Function(f) => {
                     if f.c_symbol == "sub_api_fn" { saw_sub_fn = true }
-                    if f.c_symbol == "real_api" { saw_real = true }
-                    if f.c_symbol == "helper_inline" { saw_inline = true }
+                    if f.c_symbol == "real_api" {
+                        saw_real_extern = f.linkage is bindgen.ir.FnLinkage.Extern
+                    }
+                    if f.c_symbol == "helper_inline" {
+                        saw_inline_linkage = f.linkage is bindgen.ir.FnLinkage.StaticInline
+                    }
                     if f.c_symbol == "unprototyped_fn" { saw_unproto = true }
+                }
+                .GlobalVar(g) => {
+                    if g.c_symbol == "api_counter" && !g.is_const { saw_counter = true }
+                    if g.c_symbol == "api_ro" && g.is_const { saw_ro = true }
+                    if g.c_symbol == "hidden_local" { saw_hidden = true }
                 }
                 .Constant(cv) => {
                     if d.name is .Some(n) {
@@ -201,9 +213,12 @@ test "libclang excludes static inline, extracts #define macros, and honors allow
         }
 
         assert saw_sub_fn
-        assert saw_real
-        assert !saw_inline
+        assert saw_real_extern
+        assert saw_inline_linkage
         assert !saw_unproto
+        assert saw_counter
+        assert saw_ro
+        assert !saw_hidden
         assert saw_ok
         assert saw_flags
         assert saw_neg

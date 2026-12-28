@@ -138,23 +138,29 @@ priv fn should_upgrade_decl(existing: Decl, candidate: Decl) -> bool {
             if prev.is_definition { return false }
             match candidate.kind {
                 .Record(next) => next.is_definition
-                .Enum(_) | .Typedef(_) | .Function(_) | .Constant(_) => false
+                .Enum(_) | .Typedef(_) | .Function(_) | .GlobalVar(_) | .Constant(_) => false
             }
         }
         .Enum(prev) => {
             if prev.is_definition { return false }
             match candidate.kind {
                 .Enum(next) => next.is_definition
-                .Record(_) | .Typedef(_) | .Function(_) | .Constant(_) => false
+                .Record(_) | .Typedef(_) | .Function(_) | .GlobalVar(_) | .Constant(_) => false
             }
         }
         .Function(prev) => match candidate.kind {
             .Function(next) => {
+                if (prev.linkage is .StaticInline) && (next.linkage is .Extern) {
+                    return true
+                }
+                if (prev.linkage is .Extern) && (next.linkage is .StaticInline) {
+                    return false
+                }
                 count_named_params(next.params.view_of()) > count_named_params(prev.params.view_of())
             }
-            .Record(_) | .Enum(_) | .Typedef(_) | .Constant(_) => false
+            .Record(_) | .Enum(_) | .Typedef(_) | .GlobalVar(_) | .Constant(_) => false
         }
-        .Typedef(_) | .Constant(_) => false
+        .Typedef(_) | .GlobalVar(_) | .Constant(_) => false
     }
 }
 
@@ -283,6 +289,7 @@ pub fn TranslationUnit.validate(u: TranslationUnit) fails { InvariantError } {
                     check_type_id(p.ty, type_count)?
                 }
             }
+            .GlobalVar(g) => check_type_id(g.ty, type_count)?
             .Constant(_) => {}
         }
     }

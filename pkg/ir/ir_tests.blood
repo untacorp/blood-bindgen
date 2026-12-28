@@ -68,7 +68,7 @@ test "forward declaration upgrades cleanly to definition by USR" {
                 assert r.is_definition
                 assert r.fields.len() == 1
             }
-            .Enum(_) | .Typedef(_) | .Function(_) | .Constant(_) => assert false
+            .Enum(_) | .Typedef(_) | .Function(_) | .GlobalVar(_) | .Constant(_) => assert false
         }
     } else {
         assert false
