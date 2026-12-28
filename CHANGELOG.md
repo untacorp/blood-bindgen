@@ -4,6 +4,8 @@ All notable changes to `blood-bindgen` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-29
+
 ### Added
 - Nine new verified FFI examples under `examples/` alongside `c_vec` and `zstd`: [`lz4`](examples/lz4/README.md), [`zlib`](examples/zlib/README.md), [`sqlite`](examples/sqlite/README.md), [`expat`](examples/expat/README.md), [`png`](examples/png/README.md), [`cairo`](examples/cairo/README.md), [`libuv`](examples/libuv/README.md), [`curl`](examples/curl/README.md), and [`cpp_extern_c`](examples/cpp_extern_c/README.md), all audited with `blood-bindgen check --strict` and verified in CI.
 - `blood-bindgen check <HEADER> <BINDINGS...>` subcommand (plus explicit `generate` alias preserving default `<HEADER>` invocation), powered by pure (`caps: []`) [`blood_parse.blood`](pkg/codegen/blood_parse.blood) and [`audit.blood`](pkg/codegen/audit.blood), auditing multi-file `.blood` FFI declarations against C or `extern "C"` C++ headers (`--format text|json`, `--allow-missing-symbols`, `--strict` exit code `2` on warnings, `1` on errors).
