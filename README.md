@@ -1,5 +1,7 @@
 # `blood-bindgen`
 
+[![BloodPkg](https://bloodpkg.org/badge/untacorp/blood-bindgen.svg)](https://bloodpkg.org/pkg/untacorp/blood-bindgen/)
+
 **Pure Blood (`v0.0.25`)** ABI-verified C header to Blood FFI binding generator backed by `libclang` — built natively in Blood with pure (`caps: []`) IR and codegen libraries and zero Python/scripting runtime dependencies.
 
 ## Prerequisites
